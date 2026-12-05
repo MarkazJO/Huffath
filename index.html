@@ -971,7 +971,7 @@
         // ==========================================
         // LOCAL CACHE & RAW GOOGLE SHEETS PROCESSOR
         // ==========================================
-        const HUFFATH_CACHE_KEY = 'huffath_dashboard_cache_v2';
+        const HUFFATH_CACHE_KEY = 'huffath_dashboard_cache_v3';
         const FIRESTORE_PROJECT_ID = 'huffath-forqan-2026';
         const FIRESTORE_REST_BASE = `https://firestore.googleapis.com/v1/projects/${FIRESTORE_PROJECT_ID}/databases/(default)/documents`;
         const LEGACY_APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbzmG715vEE01EX_H6B84U6n542MS08hYH9A_Ze18zt6eJgApsx9HXhtqvRfFKv8obIf/exec';
@@ -1168,53 +1168,161 @@
             return settings;
         };
 
-        const parseRawPointsLogMap = (sheet) => {
+        const normalizeArabicStudentName = (raw) => {
+            if (raw === null || raw === undefined) return '';
+            return raw
+                .toString()
+                .trim()
+                .toLowerCase()
+                .replace(/[\u064B-\u065F\u0670\u0640]/g, '') // strip Arabic diacritics & tatweel
+                .replace(/[أإآ]/g, 'ا')
+                .replace(/ى/g, 'ي')
+                .replace(/ة/g, 'ه')
+                .replace(/عبد\s+ال/g, 'عبدال') // treat "عبد الله" / "عبدالله" & "عبد الرحمن" / "عبدالرحمن" consistently
+                .replace(/\s+/g, ' ')
+                .trim();
+        };
+
+        const createStudentNameResolver = (canonicalNames) => {
+            const entries = [];
+            const exactTrimmedMap = new Map();
+            const exactNormMap = new Map();
+            const seenTrimmed = new Set();
+
+            (canonicalNames || []).forEach((raw) => {
+                const trimmed = raw ? raw.toString().trim() : '';
+                if (!trimmed || seenTrimmed.has(trimmed)) return;
+                seenTrimmed.add(trimmed);
+                const norm = normalizeArabicStudentName(trimmed);
+                const words = norm ? norm.split(' ').filter(Boolean) : [];
+                const entry = { canonical: trimmed, norm, words };
+                entries.push(entry);
+                exactTrimmedMap.set(trimmed, trimmed);
+                if (norm) {
+                    if (!exactNormMap.has(norm)) exactNormMap.set(norm, []);
+                    exactNormMap.get(norm).push(trimmed);
+                }
+            });
+
+            return (inputName, sourceSheet = '') => {
+                if (inputName === null || inputName === undefined) return null;
+                const trimmed = inputName.toString().trim();
+                if (!trimmed) return null;
+
+                // 1. Exact trimmed match
+                if (exactTrimmedMap.has(trimmed)) {
+                    return exactTrimmedMap.get(trimmed);
+                }
+
+                const norm = normalizeArabicStudentName(trimmed);
+                if (!norm) return null;
+
+                // 2. Exact Arabic-normalized full name match (unique)
+                const exactNormMatches = exactNormMap.get(norm) || [];
+                if (exactNormMatches.length === 1) {
+                    return exactNormMatches[0];
+                }
+                if (exactNormMatches.length > 1) {
+                    console.warn(`⚠️ Ambiguous student name "${trimmed}"${sourceSheet ? ` in ${sourceSheet}` : ''}:`, exactNormMatches);
+                    return null;
+                }
+
+                const qWords = norm.split(' ').filter(Boolean);
+                if (qWords.length === 0) return null;
+
+                // 3. Ordered prefix words match (e.g., unique first name "علي", or first+second "يوسف خالد")
+                const prefixMatches = entries.filter((entry) => {
+                    if (entry.words.length < qWords.length) return false;
+                    for (let i = 0; i < qWords.length; i++) {
+                        if (entry.words[i] !== qWords[i]) return false;
+                    }
+                    return true;
+                });
+
+                if (prefixMatches.length === 1) {
+                    return prefixMatches[0].canonical;
+                }
+                if (prefixMatches.length > 1) {
+                    console.warn(
+                        `⚠️ Ambiguous student name "${trimmed}"${sourceSheet ? ` in ${sourceSheet}` : ''} (matches ${prefixMatches.length} students):`,
+                        prefixMatches.map((m) => m.canonical)
+                    );
+                    return null;
+                }
+
+                // 4. For multi-word inputs (e.g., first + last skipping middle name like "يوسف الشدفان"):
+                // match only if EVERY word exists in the student's words and resolves uniquely
+                if (qWords.length >= 2) {
+                    const allWordsMatches = entries.filter((entry) =>
+                        qWords.every((w) => entry.words.includes(w))
+                    );
+                    if (allWordsMatches.length === 1) {
+                        return allWordsMatches[0].canonical;
+                    }
+                    if (allWordsMatches.length > 1) {
+                        console.warn(
+                            `⚠️ Ambiguous student name "${trimmed}"${sourceSheet ? ` in ${sourceSheet}` : ''} (matches ${allWordsMatches.length} students):`,
+                            allWordsMatches.map((m) => m.canonical)
+                        );
+                    }
+                }
+
+                return null;
+            };
+        };
+
+        const parseRawPointsLogMap = (sheet, resolveStudentName) => {
             if (!sheet || !Array.isArray(sheet.rows) || sheet.rows.length < 2) return {};
             const map = {};
             sheet.rows.slice(1).forEach((row) => {
                 if (!Array.isArray(row)) return;
-                const name = row[0] ? row[0].toString().trim() : '';
+                const rawName = row[0] ? row[0].toString().trim() : '';
                 const dateStr = normalizeSheetDateString(row[1]);
                 const points = parseRawPointsValue(row[2]);
                 const reason = row[3] ? row[3].toString().trim() : '';
-                if (!name || !dateStr || points === null) return;
-                if (!map[name]) map[name] = [];
-                map[name].push({ date: dateStr, points, reason });
+                if (!rawName || !dateStr || points === null) return;
+                const key = resolveStudentName ? resolveStudentName(rawName, 'PointsLog') : rawName;
+                if (!key) return;
+                if (!map[key]) map[key] = [];
+                map[key].push({ date: dateStr, points, reason });
             });
             return map;
         };
 
-        const parseRawWarningsMap = (sheet) => {
+        const parseRawWarningsMap = (sheet, resolveStudentName) => {
             if (!sheet || !Array.isArray(sheet.rows) || sheet.rows.length < 2) return {};
             const map = {};
             sheet.rows.slice(1).forEach((row) => {
                 if (!Array.isArray(row)) return;
-                const name = row[0] ? row[0].toString().trim() : '';
+                const rawName = row[0] ? row[0].toString().trim() : '';
                 const dateStr = normalizeSheetDateString(row[1]);
                 const reason = row[2] ? row[2].toString().trim() : '';
-                if (!name || !dateStr) return;
-                if (!map[name]) map[name] = [];
-                map[name].push({ date: dateStr, reason });
+                if (!rawName || !dateStr) return;
+                const key = resolveStudentName ? resolveStudentName(rawName, 'Warnings') : rawName;
+                if (!key) return;
+                if (!map[key]) map[key] = [];
+                map[key].push({ date: dateStr, reason });
             });
             return map;
         };
 
-        const parseRawNotesMap = (sheet) => {
+        const parseRawNotesMap = (sheet, resolveStudentName) => {
             if (!sheet || !Array.isArray(sheet.rows) || sheet.rows.length < 2) return {};
             const map = {};
             sheet.rows.slice(1).forEach((row) => {
                 if (!Array.isArray(row)) return;
                 const rawName = row[1];
                 if (!rawName) return;
+                const key = resolveStudentName ? resolveStudentName(rawName, 'Notes') : rawName.toString().trim();
+                if (!key) return;
                 const note = row[2] ? row[2].toString().trim() : '';
-                map[rawName] = note;
-                const trimmed = rawName.toString().trim();
-                if (trimmed && trimmed !== rawName) map[trimmed] = note;
+                if (!note) return;
+                map[key] = map[key] ? `${map[key]}\n${note}` : note;
             });
             return map;
         };
 
-        const parseRawTestsMap = (sheet) => {
+        const parseRawTestsMap = (sheet, resolveStudentName) => {
             if (!sheet || !Array.isArray(sheet.rows) || sheet.rows.length < 2) return {};
             const map = {};
             sheet.rows.slice(1).forEach((row) => {
@@ -1222,18 +1330,14 @@
                 const dateStr = normalizeSheetDateString(row[0]);
                 const rawName = row[1];
                 if (!rawName || !dateStr) return;
+                const key = resolveStudentName ? resolveStudentName(rawName, 'Tests') : rawName.toString().trim();
+                if (!key) return;
                 const testName = row[2] ? row[2].toString().trim() : '';
                 const grade = row[3] ? row[3].toString().trim() : '';
                 const record = { name: testName, grade };
 
-                if (!map[rawName]) map[rawName] = {};
-                map[rawName][dateStr] = record;
-
-                const trimmed = rawName.toString().trim();
-                if (trimmed && trimmed !== rawName) {
-                    if (!map[trimmed]) map[trimmed] = {};
-                    map[trimmed][dateStr] = record;
-                }
+                if (!map[key]) map[key] = {};
+                map[key][dateStr] = record;
             });
             return map;
         };
@@ -1270,7 +1374,7 @@
             return 'bg-rose-50 text-rose-700 border-rose-200';
         };
 
-        const parseRawShariaExamsMap = (sheet) => {
+        const parseRawShariaExamsMap = (sheet, resolveStudentName) => {
             if (!sheet || !Array.isArray(sheet.rows) || sheet.rows.length < 2) return {};
 
             // Find the header row where col 0 is "الاسم"
@@ -1302,6 +1406,9 @@
                 const trimmedName = rawName.trim();
                 if (!trimmedName) return;
 
+                const key = resolveStudentName ? resolveStudentName(trimmedName, 'اختبارات العلوم الشرعية') : trimmedName;
+                if (!key) return;
+
                 const exams = [];
                 subjects.forEach((subj) => {
                     const score = parseRawShariaExamScore(row[subj.col]);
@@ -1315,10 +1422,7 @@
                     }
                 });
 
-                map[rawName] = exams;
-                if (trimmedName !== rawName) {
-                    map[trimmedName] = exams;
-                }
+                map[key] = exams;
             });
 
             return map;
@@ -1343,15 +1447,6 @@
         const processRawSheetsToDashboard = (rawPayload) => {
             const sheets = Array.isArray(rawPayload?.sheets) ? rawPayload.sheets : [];
             const settings = parseRawSettings(findRawSheetByName(sheets, 'Settings'));
-            const notesMap = parseRawNotesMap(findRawSheetByName(sheets, 'Notes'));
-            const testsMap = parseRawTestsMap(findRawSheetByName(sheets, 'Tests'));
-            const pointsLogMap = parseRawPointsLogMap(findRawSheetByName(sheets, 'PointsLog'));
-            const warningsMap = parseRawWarningsMap(findRawSheetByName(sheets, 'Warnings'));
-            const shariaSheet =
-                findRawSheetByName(sheets, 'اختبارات العلوم الشرعية') ||
-                sheets.find((s) => (s.name || '').includes('العلوم الشرعية')) ||
-                null;
-            const shariaExamsMap = parseRawShariaExamsMap(shariaSheet);
 
             // Preserve original recitation tab ordering, plus auto-include any newly added recitation sheets
             const selectedRecitationSheets = [];
@@ -1376,6 +1471,29 @@
                     seenIds.add(key);
                 }
             });
+
+            // Collect canonical student names first so any auxiliary sheet can match by unique first name
+            const canonicalStudentNames = [];
+            selectedRecitationSheets.forEach((sheet) => {
+                if (!Array.isArray(sheet.rows) || sheet.rows.length < 3) return;
+                sheet.rows.slice(2).forEach((row) => {
+                    if (Array.isArray(row) && row[1]) {
+                        const trimmed = row[1].toString().trim();
+                        if (trimmed) canonicalStudentNames.push(trimmed);
+                    }
+                });
+            });
+
+            const resolveStudentName = createStudentNameResolver(canonicalStudentNames);
+            const notesMap = parseRawNotesMap(findRawSheetByName(sheets, 'Notes'), resolveStudentName);
+            const testsMap = parseRawTestsMap(findRawSheetByName(sheets, 'Tests'), resolveStudentName);
+            const pointsLogMap = parseRawPointsLogMap(findRawSheetByName(sheets, 'PointsLog'), resolveStudentName);
+            const warningsMap = parseRawWarningsMap(findRawSheetByName(sheets, 'Warnings'), resolveStudentName);
+            const shariaSheet =
+                findRawSheetByName(sheets, 'اختبارات العلوم الشرعية') ||
+                sheets.find((s) => (s.name || '').includes('العلوم الشرعية')) ||
+                null;
+            const shariaExamsMap = parseRawShariaExamsMap(shariaSheet, resolveStudentName);
 
             const students = [];
             let currentId = 1;
