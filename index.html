@@ -2648,7 +2648,6 @@
             const [showPoints, setShowPoints] = useState(true);
             const [showSard, setShowSard] = useState(false);
             const [showProgressBars, setShowProgressBars] = useState(true);
-            const [showGrades, setShowGrades] = useState(true);
             const [showAttendance, setShowAttendance] = useState(true);
             const [showNotes, setShowNotes] = useState(true);
             const [showShariaExams, setShowShariaExams] = useState(true);
@@ -3130,9 +3129,6 @@
                                         {showProgressBars && (
                                             <th className="p-1 border border-slate-300 w-28 text-center">نسب الإنجاز</th>
                                         )}
-                                        {showGrades && (
-                                            <th className="p-1 border border-slate-300 text-center w-14">التقييم</th>
-                                        )}
                                         {showAttendance && (
                                             <th className="p-1 border border-slate-300 text-center w-12">الحضور</th>
                                         )}
@@ -3225,17 +3221,6 @@
                                                         compositeProgress={item.metrics.compositeProgress}
                                                         gradeFactor={item.metrics.gradeFactor}
                                                     />
-                                                </td>
-                                            )}
-                                            {showGrades && (
-                                                <td className="p-1 border border-slate-300 text-center">
-                                                    {item.currentNewGrade ? (
-                                                        <span className={`px-1.5 py-0.5 rounded text-[8px] font-bold whitespace-nowrap inline-block ${getGradePillClass(item.currentNewGrade)}`}>
-                                                            {item.currentNewGrade}
-                                                        </span>
-                                                    ) : (
-                                                        <span className="text-slate-400 text-[8.5px]">---</span>
-                                                    )}
                                                 </td>
                                             )}
                                             {showAttendance && (
@@ -4029,16 +4014,6 @@
                                                         className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 border-slate-300"
                                                     />
                                                     <span>أشرطة ونسب الإنجاز (%)</span>
-                                                </label>
-
-                                                <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-700 select-none">
-                                                    <input 
-                                                        type="checkbox" 
-                                                        checked={showGrades} 
-                                                        onChange={(e) => setShowGrades(e.target.checked)} 
-                                                        className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 border-slate-300"
-                                                    />
-                                                    <span>التقييمات ومعدل العلامات</span>
                                                 </label>
 
                                                 <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-700 select-none">
@@ -5601,71 +5576,131 @@
                                 </div>
                             )}
 
-                            {/* Student All-time Points Summary Banner (Controlled by settings.ShowPointsForStudent) */}
-                            {showPointsForStudent && studentPts && (
-                                <div className="bg-gradient-to-r from-amber-50 to-orange-50/50 p-4 rounded-2xl border border-amber-200/70 flex flex-col sm:flex-row items-center justify-between gap-4">
-                                    <div className="flex items-center gap-3">
-                                        <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-200 flex items-center justify-center text-amber-700 shrink-0">
-                                            <Award size={22} />
-                                        </div>
-                                        <div>
-                                            <h4 className="text-xs font-black text-amber-950 flex items-center gap-1.5">
-                                                <span>إجمالي نقاط التنافس التراكمية (All-Time)</span>
-                                                {studentPts.isCompleter && (
-                                                    <span className="text-[9px] bg-purple-100 text-purple-800 border border-purple-200 px-1.5 py-0.2 rounded font-black">
-                                                        خاتم
+                            {/* Student All-time Points Summary Banner & Paper Currency Due Card (Controlled by settings.ShowPointsForStudent) */}
+                            {showPointsForStudent && studentPts && (() => {
+                                const totalEarnedPoints = studentPts.totalPoints;
+                                const deliveredCurrency = studentPts.websiteGivingPoints || 0;
+                                const moneyToBeGiven = totalEarnedPoints - deliveredCurrency;
+
+                                return (
+                                    <>
+                                        <div className="bg-gradient-to-r from-amber-50 to-orange-50/50 p-4 rounded-2xl border border-amber-200/70 flex flex-col sm:flex-row items-center justify-between gap-4">
+                                            <div className="flex items-center gap-3">
+                                                <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-200 flex items-center justify-center text-amber-700 shrink-0">
+                                                    <Award size={22} />
+                                                </div>
+                                                <div>
+                                                    <h4 className="text-xs font-black text-amber-950 flex items-center gap-1.5">
+                                                        <span>إجمالي نقاط التنافس التراكمية (All-Time)</span>
+                                                        {studentPts.isCompleter && (
+                                                            <span className="text-[9px] bg-purple-100 text-purple-800 border border-purple-200 px-1.5 py-0.2 rounded font-black">
+                                                                خاتم
+                                                            </span>
+                                                        )}
+                                                    </h4>
+                                                    <p className="text-[11px] text-amber-800 font-semibold">حساب شامل لكافة جلساتك المسجلة في النظام</p>
+                                                </div>
+                                            </div>
+                                            <div className="flex items-center gap-2">
+                                                <span className={`text-2xl font-black font-mono px-3 py-1 rounded-xl border ${
+                                                    studentPts.totalPoints >= 0 ? 'bg-white text-amber-800 border-amber-200 shadow-xs' : 'bg-red-50 text-red-700 border-red-200'
+                                                }`}>
+                                                    {studentPts.totalPoints} <span className="text-xs font-bold">نقطة</span>
+                                                </span>
+                                            </div>
+                                            <div className="grid grid-cols-5 gap-1.5 sm:gap-2 text-center text-[9px] sm:text-[10px] w-full sm:w-auto">
+                                                <div className="bg-white/90 px-2 sm:px-2.5 py-1.5 rounded-xl border border-amber-200/60 shadow-xs">
+                                                    <span className="block text-slate-400 font-bold">جديد</span>
+                                                    <span className="font-mono font-black text-indigo-700">+{studentPts.jadidPoints}</span>
+                                                </div>
+                                                <div className="bg-white/90 px-2 sm:px-2.5 py-1.5 rounded-xl border border-amber-200/60 shadow-xs">
+                                                    <span className="block text-slate-400 font-bold">مراجعة</span>
+                                                    <span className="font-mono font-black text-sky-700">+{studentPts.reviewPoints}</span>
+                                                </div>
+                                                <div className="bg-white/90 px-2 sm:px-2.5 py-1.5 rounded-xl border border-amber-200/60 shadow-xs">
+                                                    <span className="block text-slate-400 font-bold">اختبار</span>
+                                                    <span className="font-mono font-black text-purple-700">+{studentPts.testPoints}</span>
+                                                </div>
+                                                <div className="bg-white/90 px-2 sm:px-2.5 py-1.5 rounded-xl border border-amber-200/60 shadow-xs">
+                                                    <span className="block text-slate-400 font-bold">حضور</span>
+                                                    <span className={`font-mono font-black ${studentPts.attendancePoints >= 0 ? 'text-emerald-700' : 'text-red-600'}`}>
+                                                        {studentPts.attendancePoints >= 0 ? `+${studentPts.attendancePoints}` : studentPts.attendancePoints}
                                                     </span>
-                                                )}
-                                            </h4>
-                                            <p className="text-[11px] text-amber-800 font-semibold">حساب شامل لكافة جلساتك المسجلة في النظام</p>
+                                                </div>
+                                                <div 
+                                                    onClick={() => setViewingPointsLogStudent(currentStudent)}
+                                                    className="bg-white/90 px-2 sm:px-2.5 py-1.5 rounded-xl border border-amber-200/60 shadow-xs cursor-pointer hover:bg-amber-50/80 hover:border-amber-300 transition-all select-none group/deduct"
+                                                    title="انقر لعرض سجل العملة والمنح والخصومات"
+                                                >
+                                                    <span className="block text-slate-400 font-bold group-hover/deduct:text-amber-700 transition-colors flex items-center justify-center gap-0.5">
+                                                        <span>عملة</span>
+                                                        <span className="text-[8px] text-amber-500">↗</span>
+                                                    </span>
+                                                    {(() => {
+                                                        const netPoints = (studentPts.extraGivingPoints || 0) + (studentPts.deductionPoints || 0);
+                                                        if (netPoints < 0) return <span className="font-mono font-black text-rose-600">{netPoints}</span>;
+                                                        if (netPoints > 0) return <span className="font-mono font-black text-emerald-700">+{netPoints}</span>;
+                                                        if ((studentPts.websiteGivingPoints || 0) > 0) return <span className="font-mono font-black text-sky-700">+{studentPts.websiteGivingPoints}</span>;
+                                                        return <span className="font-mono font-black text-slate-400">0</span>;
+                                                    })()}
+                                                </div>
+                                            </div>
                                         </div>
-                                    </div>
-                                    <div className="flex items-center gap-2">
-                                        <span className={`text-2xl font-black font-mono px-3 py-1 rounded-xl border ${
-                                            studentPts.totalPoints >= 0 ? 'bg-white text-amber-800 border-amber-200 shadow-xs' : 'bg-red-50 text-red-700 border-red-200'
-                                        }`}>
-                                            {studentPts.totalPoints} <span className="text-xs font-bold">نقطة</span>
-                                        </span>
-                                    </div>
-                                    <div className="grid grid-cols-5 gap-1.5 sm:gap-2 text-center text-[9px] sm:text-[10px] w-full sm:w-auto">
-                                        <div className="bg-white/90 px-2 sm:px-2.5 py-1.5 rounded-xl border border-amber-200/60 shadow-xs">
-                                            <span className="block text-slate-400 font-bold">جديد</span>
-                                            <span className="font-mono font-black text-indigo-700">+{studentPts.jadidPoints}</span>
-                                        </div>
-                                        <div className="bg-white/90 px-2 sm:px-2.5 py-1.5 rounded-xl border border-amber-200/60 shadow-xs">
-                                            <span className="block text-slate-400 font-bold">مراجعة</span>
-                                            <span className="font-mono font-black text-sky-700">+{studentPts.reviewPoints}</span>
-                                        </div>
-                                        <div className="bg-white/90 px-2 sm:px-2.5 py-1.5 rounded-xl border border-amber-200/60 shadow-xs">
-                                            <span className="block text-slate-400 font-bold">اختبار</span>
-                                            <span className="font-mono font-black text-purple-700">+{studentPts.testPoints}</span>
-                                        </div>
-                                        <div className="bg-white/90 px-2 sm:px-2.5 py-1.5 rounded-xl border border-amber-200/60 shadow-xs">
-                                            <span className="block text-slate-400 font-bold">حضور</span>
-                                            <span className={`font-mono font-black ${studentPts.attendancePoints >= 0 ? 'text-emerald-700' : 'text-red-600'}`}>
-                                                {studentPts.attendancePoints >= 0 ? `+${studentPts.attendancePoints}` : studentPts.attendancePoints}
-                                            </span>
-                                        </div>
+
+                                        {/* Student Paper Currency Due KPI */}
                                         <div 
                                             onClick={() => setViewingPointsLogStudent(currentStudent)}
-                                            className="bg-white/90 px-2 sm:px-2.5 py-1.5 rounded-xl border border-amber-200/60 shadow-xs cursor-pointer hover:bg-amber-50/80 hover:border-amber-300 transition-all select-none group/deduct"
+                                            className="bg-gradient-to-br from-emerald-50 via-teal-50/40 to-slate-50 p-4 rounded-2xl border border-emerald-200/90 shadow-xs flex flex-col sm:flex-row items-center justify-between gap-4 cursor-pointer hover:border-emerald-300 hover:shadow-sm transition-all group"
                                             title="انقر لعرض سجل العملة والمنح والخصومات"
                                         >
-                                            <span className="block text-slate-400 font-bold group-hover/deduct:text-amber-700 transition-colors flex items-center justify-center gap-0.5">
-                                                <span>عملة</span>
-                                                <span className="text-[8px] text-amber-500">↗</span>
-                                            </span>
-                                            {(() => {
-                                                const netPoints = (studentPts.extraGivingPoints || 0) + (studentPts.deductionPoints || 0);
-                                                if (netPoints < 0) return <span className="font-mono font-black text-rose-600">{netPoints}</span>;
-                                                if (netPoints > 0) return <span className="font-mono font-black text-emerald-700">+{netPoints}</span>;
-                                                if ((studentPts.websiteGivingPoints || 0) > 0) return <span className="font-mono font-black text-sky-700">+{studentPts.websiteGivingPoints}</span>;
-                                                return <span className="font-mono font-black text-slate-400">0</span>;
-                                            })()}
+                                            <div className="flex items-center gap-3.5">
+                                                <div className="w-11 h-11 rounded-2xl bg-emerald-600 text-white flex items-center justify-center shadow-md shadow-emerald-600/20 shrink-0 group-hover:scale-105 transition-transform">
+                                                    <Banknote size={24} />
+                                                </div>
+                                                <div>
+                                                    <div className="flex items-center gap-2 flex-wrap">
+                                                        <h4 className="text-xs font-black text-emerald-950">
+                                                            العملة الورقية المستحقة لك
+                                                        </h4>
+                                                        <span className="text-[9px] bg-emerald-100 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded-full font-black">
+                                                            {moneyToBeGiven > 0 ? 'متاح للاستلام' : moneyToBeGiven === 0 ? 'مستلم بالكامل' : 'رصيد مسبق'}
+                                                        </span>
+                                                    </div>
+                                                    <p className="text-[11px] text-emerald-800/80 font-semibold mt-0.5">
+                                                        فارق نقاطك ({totalEarnedPoints}) عن العملة التي استلمتها سابقاً ({deliveredCurrency})
+                                                    </p>
+                                                </div>
+                                            </div>
+
+                                            <div className="flex items-center gap-4 w-full sm:w-auto justify-between sm:justify-end">
+                                                <div className="text-right text-[11px] font-mono hidden sm:block">
+                                                    <div className="text-slate-400 font-bold">استلمت سابقاً: <span className="text-slate-700 font-black">{deliveredCurrency}</span></div>
+                                                    <div className="text-slate-400 font-bold">إجمالي نقاطك: <span className="text-amber-800 font-black">{totalEarnedPoints}</span></div>
+                                                </div>
+                                                <div className="text-center sm:text-left">
+                                                    <span className={`inline-flex items-baseline gap-1.5 px-4 py-2 rounded-2xl border font-mono font-black shadow-xs ${
+                                                        moneyToBeGiven > 0 
+                                                            ? 'bg-emerald-600 text-white border-emerald-600 shadow-emerald-600/20' 
+                                                            : moneyToBeGiven === 0
+                                                                ? 'bg-white text-slate-600 border-slate-200'
+                                                                : 'bg-rose-50 text-rose-700 border-rose-200'
+                                                    }`}>
+                                                        <span className="text-2xl font-black">
+                                                            {moneyToBeGiven}
+                                                        </span>
+                                                        <span className="text-xs font-bold font-sans">
+                                                            عملة
+                                                        </span>
+                                                    </span>
+                                                    <span className="block text-[9.5px] font-bold text-slate-500 mt-1 text-center">
+                                                        {moneyToBeGiven > 0 ? 'متبقي لك للاستلام' : moneyToBeGiven === 0 ? 'تم استلام كامل مستحقاتك' : 'استلمت عملة إضافية مسبقاً'}
+                                                    </span>
+                                                </div>
+                                            </div>
                                         </div>
-                                    </div>
-                                </div>
-                            )}
+                                    </>
+                                );
+                            })()}
 
                             <div className="bg-white p-4 rounded-2xl border border-slate-100 shadow-sm flex flex-col sm:flex-row justify-between items-center gap-4">
                                 <div className="flex items-center gap-2 text-xs font-bold text-slate-600">
@@ -5893,6 +5928,13 @@
                             </div>
 
                         </main>
+
+                        {viewingPointsLogStudent && (
+                            <PointsLogModal
+                                student={viewingPointsLogStudent}
+                                onClose={() => setViewingPointsLogStudent(null)}
+                            />
+                        )}
                     </div>
                 );
             }
