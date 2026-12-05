@@ -1,0 +1,168 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Huffath Quran Memorization Dashboard
+// Project: huffath-forqan-2026 | Database: (default) Standard Edition
+// ===============================================================
+//
+// Access Architecture:
+//   - The web dashboard (index.html) is a public, unauthenticated,
+//     read-only client.
+//   - All writes originate exclusively from the dedicated Firebase Auth
+//     sync account (UID: PKOkVfC523RuSytiPyp5PLp3cV72,
+//     email: sync@huffath-forqan.app).
+//   - Every write is authenticated via `request.auth.uid` and strictly
+//     schema-validated on both `create` and `update`.
+//   - All unmatched collections, documents, and subcollections are
+//     denied by default.
+//
+// IMPORTANT (Public Data / PII Notice):
+//   - Because `sheets/{sheetId}` and `meta/latest` are intentionally
+//     publicly readable, NEVER export sensitive PII (e.g., emails,
+//     phone numbers, addresses, or private credentials) into these
+//     documents.
+//
+// Collection: sheets
+// Document ID: {sheetId} (approx. 6-15 exported sheet documents)
+// Access:
+//   - Public `get`, `list` (read-only dashboard)
+//   - `create`, `update`: sync agent only + strict schema validation
+//   - `delete`: sync agent only (to remove deleted sheet tabs)
+// Fields (all required, no extraneous fields allowed):
+//   - gid: int (required) - Google Sheets tab numeric ID
+//   - name: string (required, 1..200 chars) - sheet tab title
+//   - order: int (required, >= 0) - display ordering index
+//   - rowCount: int (required, >= 0) - exported row count
+//   - colCount: int (required, >= 0) - exported column count
+//   - rowsJson: string (required, <= 1000000 chars) - serialized rows JSON
+//   - updatedAt: string (required, 1..64 chars) - ISO 8601 sync timestamp
+//
+// Collection: meta
+// Document ID: latest (singleton sync metadata document; no `list`)
+// Access:
+//   - Public `get` only on `meta/latest` (`list` denied)
+//   - `create`, `update`: sync agent only + strict schema validation
+//   - `delete`: denied for everyone (including sync agent)
+// Fields (all required, no extraneous fields allowed):
+//   - generatedAt: string (required, 1..64 chars) - sync generation timestamp
+//   - version: int (required) - payload schema version
+//   - format: string (required, 1..64 chars) - payload format identifier
+//   - hash: string (required, 1..128 chars) - content digest for change detection
+//   - sheetCount: int (required, >= 0) - count of synced sheet documents
+//   - sheetIds: list (required, <= 200 items) - ordered sheet document IDs
+//   - sheetNames: list (required, <= 200 items) - ordered sheet display names
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the caller is authenticated with Firebase Auth
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the caller is the dedicated Huffath sync service account
+    function isSyncAgent() {
+      return isAuthenticated() &&
+             request.auth.uid == 'PKOkVfC523RuSytiPyp5PLp3cV72';
+    }
+
+    // Enforce exact schema: only allowed fields AND all required fields present
+    function hasExactFields(data, fields) {
+      return data.keys().hasOnly(fields) && data.keys().hasAll(fields);
+    }
+
+    // Validate string type and inclusive character length bounds
+    function isValidString(val, minLen, maxLen) {
+      return val is string &&
+             val.size() >= minLen &&
+             val.size() <= maxLen;
+    }
+
+    // Validate non-negative integer
+    function isNonNegativeInt(val) {
+      return val is int && val >= 0;
+    }
+
+    // Validate list type and maximum element count
+    function isValidList(val, maxSize) {
+      return val is list && val.size() <= maxSize;
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidSheet(data) {
+      return hasExactFields(data, [
+               'gid',
+               'name',
+               'order',
+               'rowCount',
+               'colCount',
+               'rowsJson',
+               'updatedAt'
+             ]) &&
+             data.gid is int &&
+             isValidString(data.name, 1, 200) &&
+             isNonNegativeInt(data.order) &&
+             isNonNegativeInt(data.rowCount) &&
+             isNonNegativeInt(data.colCount) &&
+             isValidString(data.rowsJson, 0, 1000000) &&
+             isValidString(data.updatedAt, 1, 64);
+    }
+
+    function isValidMetaLatest(data) {
+      return hasExactFields(data, [
+               'generatedAt',
+               'version',
+               'format',
+               'hash',
+               'sheetCount',
+               'sheetIds',
+               'sheetNames'
+             ]) &&
+             isValidString(data.generatedAt, 1, 64) &&
+             data.version is int &&
+             isValidString(data.format, 1, 64) &&
+             isValidString(data.hash, 1, 128) &&
+             isNonNegativeInt(data.sheetCount) &&
+             isValidList(data.sheetIds, 200) &&
+             isValidList(data.sheetNames, 200);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Default deny: block all reads and writes on any unmatched path
+    // (including any subcollections or future collections).
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Exported sheet documents: public read-only (get + list);
+    // writes strictly limited to the verified sync account with full
+    // schema validation on both create and update.
+    match /sheets/{sheetId} {
+      allow get, list: if true;
+      allow create, update: if isSyncAgent() && isValidSheet(request.resource.data);
+      allow delete: if isSyncAgent();
+    }
+
+    // Sync metadata singleton: public single-document get only (no list);
+    // create/update strictly limited to the verified sync account with
+    // full schema validation; deletion unconditionally denied.
+    match /meta/latest {
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if isSyncAgent() && isValidMetaLatest(request.resource.data);
+      allow delete: if false;
+    }
+  }
+}

@@ -33,6 +33,127 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 
+    <!-- Firebase Modular Web SDK (Cloud Firestore + Persistent Local Cache) -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js";
+        import {
+            initializeFirestore,
+            getFirestore,
+            persistentLocalCache,
+            persistentMultipleTabManager,
+            collection,
+            doc,
+            getDoc,
+            getDocs,
+            onSnapshot
+        } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js";
+
+        const firebaseConfig = {
+            projectId: "huffath-forqan-2026",
+            appId: "1:508186978029:web:f69c8fe14c794e3fab4ee4",
+            storageBucket: "huffath-forqan-2026.firebasestorage.app",
+            apiKey: "AIzaSyC4bbP3fhtTXADqHdPqS6WBxD-0G93hT64",
+            authDomain: "huffath-forqan-2026.firebaseapp.com",
+            messagingSenderId: "508186978029"
+        };
+
+        const parseSheetsSnapshot = (querySnapshot, metaData = null) => {
+            const sheets = [];
+            let latestUpdatedAt = null;
+
+            querySnapshot.forEach((docSnap) => {
+                const d = docSnap.data() || {};
+                let rows = [];
+                if (typeof d.rowsJson === "string" && d.rowsJson.length > 0) {
+                    try {
+                        const parsed = JSON.parse(d.rowsJson);
+                        if (Array.isArray(parsed)) rows = parsed;
+                    } catch (err) {
+                        console.warn("Failed parsing rowsJson for sheet:", docSnap.id, err);
+                    }
+                } else if (Array.isArray(d.rows)) {
+                    rows = d.rows;
+                }
+
+                if (d.updatedAt && (!latestUpdatedAt || d.updatedAt > latestUpdatedAt)) {
+                    latestUpdatedAt = d.updatedAt;
+                }
+
+                sheets.push({
+                    id: docSnap.id,
+                    gid: d.gid ?? null,
+                    name: d.name || docSnap.id,
+                    order: Number.isFinite(Number(d.order)) ? Number(d.order) : 9999,
+                    rowCount: Number(d.rowCount) || rows.length,
+                    colCount: Number(d.colCount) || 0,
+                    updatedAt: d.updatedAt || null,
+                    rows
+                });
+            });
+
+            sheets.sort((a, b) => a.order - b.order);
+
+            return {
+                generatedAt: (metaData && metaData.generatedAt) || latestUpdatedAt || new Date().toISOString(),
+                version: 6,
+                format: "raw-sheets-v1",
+                meta: metaData || null,
+                sheets
+            };
+        };
+
+        window.HuffathFirebaseReady = (async () => {
+            try {
+                const app = initializeApp(firebaseConfig);
+                let db;
+                try {
+                    db = initializeFirestore(app, {
+                        localCache: persistentLocalCache({
+                            tabManager: persistentMultipleTabManager()
+                        })
+                    });
+                } catch (cacheErr) {
+                    db = getFirestore(app);
+                }
+
+                const bridge = {
+                    projectId: firebaseConfig.projectId,
+                    async fetchAllSheets() {
+                        const [sheetsSnap, metaSnap] = await Promise.all([
+                            getDocs(collection(db, "sheets")),
+                            getDoc(doc(db, "meta", "latest")).catch(() => null)
+                        ]);
+                        const metaData = metaSnap && metaSnap.exists() ? metaSnap.data() : null;
+                        return parseSheetsSnapshot(sheetsSnap, metaData);
+                    },
+                    subscribeToSheets(onData, onError) {
+                        return onSnapshot(
+                            collection(db, "sheets"),
+                            (sheetsSnap) => {
+                                const payload = parseSheetsSnapshot(sheetsSnap, null);
+                                onData(payload, {
+                                    fromCache: sheetsSnap.metadata.fromCache,
+                                    empty: sheetsSnap.empty
+                                });
+                            },
+                            (err) => {
+                                if (typeof onError === "function") onError(err);
+                            }
+                        );
+                    }
+                };
+
+                window.HuffathFirebase = bridge;
+                window.dispatchEvent(new CustomEvent("huffath-firebase-ready", { detail: bridge }));
+                return bridge;
+            } catch (err) {
+                console.error("Firebase initialization failed:", err);
+                window.HuffathFirebase = null;
+                return null;
+            }
+        })();
+    </script>
+
     <style>
         body {
             font-family: 'Cairo', sans-serif;
@@ -845,6 +966,510 @@
 
             if (count === 0) return 0;
             return sum / count;
+        };
+
+        // ==========================================
+        // LOCAL CACHE & RAW GOOGLE SHEETS PROCESSOR
+        // ==========================================
+        const HUFFATH_CACHE_KEY = 'huffath_dashboard_cache_v2';
+        const FIRESTORE_PROJECT_ID = 'huffath-forqan-2026';
+        const FIRESTORE_REST_BASE = `https://firestore.googleapis.com/v1/projects/${FIRESTORE_PROJECT_ID}/databases/(default)/documents`;
+        const LEGACY_APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbzmG715vEE01EX_H6B84U6n542MS08hYH9A_Ze18zt6eJgApsx9HXhtqvRfFKv8obIf/exec';
+
+        const fetchFromFirestoreRest = async () => {
+            const [sheetsRes, metaRes] = await Promise.all([
+                fetch(`${FIRESTORE_REST_BASE}/sheets?pageSize=100`, { cache: 'no-store' }),
+                fetch(`${FIRESTORE_REST_BASE}/meta/latest`, { cache: 'no-store' }).catch(() => null)
+            ]);
+
+            if (!sheetsRes.ok) {
+                throw new Error(`Firestore REST error: ${sheetsRes.status}`);
+            }
+
+            const sheetsJson = await sheetsRes.json();
+            const docs = Array.isArray(sheetsJson?.documents) ? sheetsJson.documents : [];
+            let metaGeneratedAt = null;
+            if (metaRes && metaRes.ok) {
+                try {
+                    const metaJson = await metaRes.json();
+                    metaGeneratedAt = metaJson?.fields?.generatedAt?.stringValue || null;
+                } catch (e) {}
+            }
+
+            let latestUpdatedAt = null;
+            const sheets = docs.map((docItem) => {
+                const f = docItem.fields || {};
+                const docId = (docItem.name || '').split('/').pop() || '';
+                let rows = [];
+                const rowsJsonStr = f.rowsJson?.stringValue;
+                if (typeof rowsJsonStr === 'string' && rowsJsonStr.length > 0) {
+                    try {
+                        const parsed = JSON.parse(rowsJsonStr);
+                        if (Array.isArray(parsed)) rows = parsed;
+                    } catch (err) {
+                        console.warn('Failed parsing REST rowsJson for sheet:', docId, err);
+                    }
+                }
+                const updatedAt = f.updatedAt?.stringValue || null;
+                if (updatedAt && (!latestUpdatedAt || updatedAt > latestUpdatedAt)) {
+                    latestUpdatedAt = updatedAt;
+                }
+                const orderNum = Number(f.order?.integerValue ?? f.order?.doubleValue ?? 9999);
+                return {
+                    id: docId,
+                    gid: Number(f.gid?.integerValue ?? 0),
+                    name: f.name?.stringValue || docId,
+                    order: Number.isFinite(orderNum) ? orderNum : 9999,
+                    rowCount: Number(f.rowCount?.integerValue ?? rows.length),
+                    colCount: Number(f.colCount?.integerValue ?? 0),
+                    updatedAt,
+                    rows
+                };
+            });
+
+            sheets.sort((a, b) => a.order - b.order);
+
+            return {
+                generatedAt: metaGeneratedAt || latestUpdatedAt || new Date().toISOString(),
+                version: 6,
+                format: 'raw-sheets-v1',
+                sheets
+            };
+        };
+
+        const DEFAULT_RECITATION_SHEETS = [
+            'Recitation Wusta',
+            'Recitation Sughra',
+            'Recitation Kubra'
+        ];
+
+        const KNOWN_AUX_SHEETS = new Set([
+            'notes',
+            'tests',
+            'settings',
+            'pointslog',
+            'warnings',
+            'اختبارات العلوم الشرعية'
+        ]);
+
+        const loadCachedDashboardData = () => {
+            try {
+                const raw = localStorage.getItem(HUFFATH_CACHE_KEY);
+                if (!raw) return null;
+                const parsed = JSON.parse(raw);
+                if (parsed && Array.isArray(parsed.students) && parsed.students.length > 0) {
+                    return parsed;
+                }
+            } catch (e) {
+                console.warn('Cache read failed:', e);
+            }
+            return null;
+        };
+
+        const saveCachedDashboardData = (payload) => {
+            try {
+                if (payload && Array.isArray(payload.students) && payload.students.length > 0) {
+                    localStorage.setItem(HUFFATH_CACHE_KEY, JSON.stringify(payload));
+                }
+            } catch (e) {
+                console.warn('Cache write failed:', e);
+            }
+        };
+
+        const normalizeSheetDateString = (rawVal) => {
+            if (rawVal === null || rawVal === undefined || rawVal === '') return '';
+            if (typeof rawVal === 'string') {
+                const trimmed = rawVal.trim();
+                const isoMatch = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
+                if (isoMatch) return isoMatch[1];
+                return trimmed;
+            }
+            if (rawVal instanceof Date && !isNaN(rawVal.getTime())) {
+                return rawVal.toISOString().slice(0, 10);
+            }
+            return String(rawVal).trim();
+        };
+
+        const isIsoDateCell = (val) => {
+            if (typeof val !== 'string') return false;
+            return /^\d{4}-\d{2}-\d{2}(T.*)?$/.test(val.trim());
+        };
+
+        const parseRawPointsValue = (rawVal) => {
+            if (rawVal === null || rawVal === undefined || rawVal === '' || typeof rawVal === 'boolean') {
+                return null;
+            }
+            if (typeof rawVal === 'number') {
+                return isNaN(rawVal) ? null : rawVal;
+            }
+            const cleaned = rawVal.toString().trim().replace(/−/g, '-');
+            if (!cleaned) return null;
+            const num = Number(cleaned);
+            return isNaN(num) ? null : num;
+        };
+
+        const parseRawPages = (text) => {
+            if (text === null || text === undefined || text === '') return null;
+
+            let cleaned = text.toString().trim();
+            if (!cleaned) return null;
+            cleaned = cleaned.replace(/ص/g, '');
+
+            const arabicDigits = '٠١٢٣٤٥٦٧٨٩';
+            cleaned = cleaned.replace(/[٠-٩]/g, (d) => arabicDigits.indexOf(d));
+
+            const nums = cleaned.match(/\d+/g);
+            if (!nums) return null;
+
+            const pages = nums.map(Number);
+
+            if (pages.length === 1) {
+                return {
+                    type: 'single',
+                    raw: cleaned,
+                    start: pages[0],
+                    end: pages[0],
+                    pages: 1
+                };
+            }
+
+            if (pages.length === 2) {
+                return {
+                    type: 'range',
+                    raw: cleaned,
+                    start: pages[0],
+                    end: pages[1],
+                    pages: Math.max(1, pages[1] - pages[0] + 1)
+                };
+            }
+
+            return {
+                type: 'list',
+                raw: cleaned,
+                list: pages,
+                pages: pages.length
+            };
+        };
+
+        const findRawSheetByName = (sheets, targetName) => {
+            const needle = targetName.trim().toLowerCase();
+            return sheets.find((s) => (s.name || '').trim().toLowerCase() === needle) || null;
+        };
+
+        const parseRawSettings = (sheet) => {
+            if (!sheet || !Array.isArray(sheet.rows)) return {};
+            const settings = {};
+            sheet.rows.forEach((row) => {
+                if (!Array.isArray(row) || row.length === 0) return;
+                const key = row[0] !== null && row[0] !== undefined ? row[0].toString().trim() : '';
+                if (!key) return;
+                settings[key] = row.length > 1 ? row[1] : '';
+            });
+            return settings;
+        };
+
+        const parseRawPointsLogMap = (sheet) => {
+            if (!sheet || !Array.isArray(sheet.rows) || sheet.rows.length < 2) return {};
+            const map = {};
+            sheet.rows.slice(1).forEach((row) => {
+                if (!Array.isArray(row)) return;
+                const name = row[0] ? row[0].toString().trim() : '';
+                const dateStr = normalizeSheetDateString(row[1]);
+                const points = parseRawPointsValue(row[2]);
+                const reason = row[3] ? row[3].toString().trim() : '';
+                if (!name || !dateStr || points === null) return;
+                if (!map[name]) map[name] = [];
+                map[name].push({ date: dateStr, points, reason });
+            });
+            return map;
+        };
+
+        const parseRawWarningsMap = (sheet) => {
+            if (!sheet || !Array.isArray(sheet.rows) || sheet.rows.length < 2) return {};
+            const map = {};
+            sheet.rows.slice(1).forEach((row) => {
+                if (!Array.isArray(row)) return;
+                const name = row[0] ? row[0].toString().trim() : '';
+                const dateStr = normalizeSheetDateString(row[1]);
+                const reason = row[2] ? row[2].toString().trim() : '';
+                if (!name || !dateStr) return;
+                if (!map[name]) map[name] = [];
+                map[name].push({ date: dateStr, reason });
+            });
+            return map;
+        };
+
+        const parseRawNotesMap = (sheet) => {
+            if (!sheet || !Array.isArray(sheet.rows) || sheet.rows.length < 2) return {};
+            const map = {};
+            sheet.rows.slice(1).forEach((row) => {
+                if (!Array.isArray(row)) return;
+                const rawName = row[1];
+                if (!rawName) return;
+                const note = row[2] ? row[2].toString().trim() : '';
+                map[rawName] = note;
+                const trimmed = rawName.toString().trim();
+                if (trimmed && trimmed !== rawName) map[trimmed] = note;
+            });
+            return map;
+        };
+
+        const parseRawTestsMap = (sheet) => {
+            if (!sheet || !Array.isArray(sheet.rows) || sheet.rows.length < 2) return {};
+            const map = {};
+            sheet.rows.slice(1).forEach((row) => {
+                if (!Array.isArray(row)) return;
+                const dateStr = normalizeSheetDateString(row[0]);
+                const rawName = row[1];
+                if (!rawName || !dateStr) return;
+                const testName = row[2] ? row[2].toString().trim() : '';
+                const grade = row[3] ? row[3].toString().trim() : '';
+                const record = { name: testName, grade };
+
+                if (!map[rawName]) map[rawName] = {};
+                map[rawName][dateStr] = record;
+
+                const trimmed = rawName.toString().trim();
+                if (trimmed && trimmed !== rawName) {
+                    if (!map[trimmed]) map[trimmed] = {};
+                    map[trimmed][dateStr] = record;
+                }
+            });
+            return map;
+        };
+
+        const parseRawShariaExamScore = (rawVal) => {
+            if (rawVal === null || rawVal === undefined || rawVal === '' || typeof rawVal === 'boolean') {
+                return null;
+            }
+            if (typeof rawVal === 'number') {
+                if (!Number.isFinite(rawVal)) return null;
+                return Math.round(rawVal * 10) / 10;
+            }
+            let str = rawVal.toString().trim();
+            if (!str || /^[-–—−]+$/.test(str)) return null;
+            const arabicDigits = '٠١٢٣٤٥٦٧٨٩';
+            str = str.replace(/[٠-٩]/g, (d) => arabicDigits.indexOf(d)).replace(/%/g, '').replace(/٬|,/g, '.').trim();
+            if (!str || /^[-–—−]+$/.test(str)) return null;
+            const num = Number(str);
+            if (!Number.isFinite(num)) return null;
+            return Math.round(num * 10) / 10;
+        };
+
+        const formatShariaScore = (score) => {
+            if (score === null || score === undefined || !Number.isFinite(Number(score))) return '';
+            const n = Math.round(Number(score) * 10) / 10;
+            return Number.isInteger(n) ? String(n) : n.toFixed(1);
+        };
+
+        const getShariaScoreBadgeClass = (score) => {
+            const n = Number(score);
+            if (n >= 90) return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+            if (n >= 75) return 'bg-sky-50 text-sky-700 border-sky-200';
+            if (n >= 50) return 'bg-amber-50 text-amber-700 border-amber-200';
+            return 'bg-rose-50 text-rose-700 border-rose-200';
+        };
+
+        const parseRawShariaExamsMap = (sheet) => {
+            if (!sheet || !Array.isArray(sheet.rows) || sheet.rows.length < 2) return {};
+
+            // Find the header row where col 0 is "الاسم"
+            let headerIdx = -1;
+            for (let i = 0; i < Math.min(sheet.rows.length, 15); i++) {
+                const firstCell = sheet.rows[i] && sheet.rows[i][0] ? sheet.rows[i][0].toString().trim() : '';
+                if (firstCell === 'الاسم') {
+                    headerIdx = i;
+                    break;
+                }
+            }
+            if (headerIdx < 0) return {};
+
+            const headerRow = sheet.rows[headerIdx] || [];
+            const subjects = [];
+            for (let col = 2; col < headerRow.length; col++) {
+                const rawHeader = headerRow[col] !== null && headerRow[col] !== undefined ? headerRow[col].toString().trim() : '';
+                if (!rawHeader || rawHeader.includes('المؤشر')) break;
+                const fullTitle = rawHeader.replace(/\s*\(من\s*\d+\)\s*/g, '').trim();
+                const shortLabel = fullTitle.replace(/^اختبار\s+/, '').trim() || fullTitle;
+                subjects.push({ col, fullTitle, subject: shortLabel, maxScore: 100 });
+            }
+            if (subjects.length === 0) return {};
+
+            const map = {};
+            sheet.rows.slice(headerIdx + 1).forEach((row) => {
+                if (!Array.isArray(row) || !row[0]) return;
+                const rawName = row[0].toString();
+                const trimmedName = rawName.trim();
+                if (!trimmedName) return;
+
+                const exams = [];
+                subjects.forEach((subj) => {
+                    const score = parseRawShariaExamScore(row[subj.col]);
+                    if (score !== null) {
+                        exams.push({
+                            subject: subj.subject,
+                            fullTitle: subj.fullTitle,
+                            score,
+                            maxScore: subj.maxScore
+                        });
+                    }
+                });
+
+                map[rawName] = exams;
+                if (trimmedName !== rawName) {
+                    map[trimmedName] = exams;
+                }
+            });
+
+            return map;
+        };
+
+        const parseRawDateMap = (sheet) => {
+            if (!sheet || !Array.isArray(sheet.rows) || sheet.rows.length < 1) return [];
+            const row1 = sheet.rows[0];
+            if (!Array.isArray(row1)) return [];
+            const dates = [];
+            row1.forEach((value, colIndex) => {
+                if (isIsoDateCell(value)) {
+                    dates.push({
+                        date: normalizeSheetDateString(value),
+                        colIndex
+                    });
+                }
+            });
+            return dates;
+        };
+
+        const processRawSheetsToDashboard = (rawPayload) => {
+            const sheets = Array.isArray(rawPayload?.sheets) ? rawPayload.sheets : [];
+            const settings = parseRawSettings(findRawSheetByName(sheets, 'Settings'));
+            const notesMap = parseRawNotesMap(findRawSheetByName(sheets, 'Notes'));
+            const testsMap = parseRawTestsMap(findRawSheetByName(sheets, 'Tests'));
+            const pointsLogMap = parseRawPointsLogMap(findRawSheetByName(sheets, 'PointsLog'));
+            const warningsMap = parseRawWarningsMap(findRawSheetByName(sheets, 'Warnings'));
+            const shariaSheet =
+                findRawSheetByName(sheets, 'اختبارات العلوم الشرعية') ||
+                sheets.find((s) => (s.name || '').includes('العلوم الشرعية')) ||
+                null;
+            const shariaExamsMap = parseRawShariaExamsMap(shariaSheet);
+
+            // Preserve original recitation tab ordering, plus auto-include any newly added recitation sheets
+            const selectedRecitationSheets = [];
+            const seenIds = new Set();
+
+            DEFAULT_RECITATION_SHEETS.forEach((sheetName) => {
+                const found = findRawSheetByName(sheets, sheetName);
+                if (found && !seenIds.has(found.id || found.name)) {
+                    selectedRecitationSheets.push(found);
+                    seenIds.add(found.id || found.name);
+                }
+            });
+
+            sheets.forEach((sheet) => {
+                const key = sheet.id || sheet.name;
+                if (seenIds.has(key)) return;
+                const lowerName = (sheet.name || '').trim().toLowerCase();
+                if (KNOWN_AUX_SHEETS.has(lowerName)) return;
+                const datesInRow1 = parseRawDateMap(sheet);
+                if (lowerName.startsWith('recitation') || datesInRow1.length > 0) {
+                    selectedRecitationSheets.push(sheet);
+                    seenIds.add(key);
+                }
+            });
+
+            const students = [];
+            let currentId = 1;
+
+            selectedRecitationSheets.forEach((sheet) => {
+                if (!Array.isArray(sheet.rows) || sheet.rows.length < 3) return;
+                const dates = parseRawDateMap(sheet);
+                const dataRows = sheet.rows.slice(2);
+
+                dataRows.forEach((row) => {
+                    if (!Array.isArray(row) || !row[1]) return;
+                    const name = row[1].toString();
+                    const trimmedName = name.trim();
+                    if (!trimmedName) return;
+
+                    const student = {
+                        id: currentId++,
+                        group: row[0] || '',
+                        name,
+                        notes: notesMap[name] || notesMap[trimmedName] || '',
+                        pointsLog: pointsLogMap[trimmedName] || pointsLogMap[name] || [],
+                        warningsLog: warningsMap[trimmedName] || warningsMap[name] || [],
+                        shariaExams: shariaExamsMap[trimmedName] || shariaExamsMap[name] || [],
+                        history: []
+                    };
+
+                    dates.forEach((d) => {
+                        const c = d.colIndex;
+                        const newLesson = parseRawPages(row[c]);
+                        const reviewLesson = parseRawPages(row[c + 2]);
+
+                        const statusVal = row[c + 4] ? row[c + 4].toString().trim() : null;
+                        let attendance = { status: null, present: null };
+                        if (statusVal) {
+                            attendance = {
+                                status: statusVal,
+                                present: statusVal.includes('حضر')
+                            };
+                        }
+
+                        const testRecord =
+                            (testsMap[name] && testsMap[name][d.date]) ||
+                            (testsMap[trimmedName] && testsMap[trimmedName][d.date]) ||
+                            null;
+
+                        if (!newLesson && !reviewLesson && attendance.status == null && !testRecord) return;
+
+                        const historyEntry = {
+                            date: d.date,
+                            attendance,
+                            new: newLesson
+                                ? {
+                                    ...newLesson,
+                                    grade: row[c + 1] ? row[c + 1].toString().trim() : '',
+                                    sheetPages: null
+                                }
+                                : null,
+                            review: reviewLesson
+                                ? {
+                                    ...reviewLesson,
+                                    grade: row[c + 3] ? row[c + 3].toString().trim() : '',
+                                    sheetPages: null
+                                }
+                                : null
+                        };
+
+                        if (testRecord) {
+                            historyEntry.test = testRecord;
+                        }
+
+                        student.history.push(historyEntry);
+                    });
+
+                    students.push(student);
+                });
+            });
+
+            return {
+                generatedAt: rawPayload?.generatedAt || new Date().toISOString(),
+                version: 6,
+                settings,
+                students
+            };
+        };
+
+        const normalizeDashboardPayload = (payload) => {
+            if (!payload || typeof payload !== 'object') return null;
+            if (Array.isArray(payload.sheets)) {
+                return processRawSheetsToDashboard(payload);
+            }
+            if (Array.isArray(payload.students)) {
+                return payload;
+            }
+            return null;
         };
 
         const initialData = {
@@ -1705,6 +2330,7 @@
             showProgressBars = true,
             showAttendance = true,
             showNotes = true,
+            showShariaExams = true,
             showSignatures = true
         }) => {
             if (!item) return null;
@@ -1910,6 +2536,29 @@
                         </table>
                     </div>
 
+                    {/* Sharia Sciences Exams */}
+                    {showShariaExams && Array.isArray(item.student.shariaExams) && item.student.shariaExams.length > 0 && (
+                        <div className="bg-teal-50 border border-teal-200 p-2.5 rounded-xl text-xs text-teal-950 space-y-1.5">
+                            <div className="font-bold flex items-center justify-between">
+                                <div className="flex items-center gap-1.5">
+                                    <BookOpen size={14} className="text-teal-700" />
+                                    <span>اختبارات العلوم الشرعية:</span>
+                                </div>
+                                <span className="text-[10px] text-teal-700 font-bold">العلامة من 100</span>
+                            </div>
+                            <div className="grid grid-cols-3 gap-2">
+                                {item.student.shariaExams.map((exam, eIdx) => (
+                                    <div key={eIdx} className="flex justify-between items-center bg-white/90 px-2.5 py-1.5 rounded-lg border border-teal-100 text-[11px]">
+                                        <span className="font-bold text-slate-800">{exam.fullTitle}</span>
+                                        <span className={`font-mono font-black px-1.5 py-0.5 rounded border text-[10px] ${getShariaScoreBadgeClass(exam.score)}`}>
+                                            {formatShariaScore(exam.score)}%
+                                        </span>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+
                     {/* Teacher Notes */}
                     {showNotes && item.student.notes && (
                         <div className="bg-blue-50 border border-blue-200 p-2.5 rounded-xl text-xs text-blue-900">
@@ -2002,6 +2651,7 @@
             const [showGrades, setShowGrades] = useState(true);
             const [showAttendance, setShowAttendance] = useState(true);
             const [showNotes, setShowNotes] = useState(true);
+            const [showShariaExams, setShowShariaExams] = useState(true);
             const [showSummaryCards, setShowSummaryCards] = useState(true);
             const [showSignatures, setShowSignatures] = useState(true);
             const [separatePages, setSeparatePages] = useState(false); // Only page break per student in detailed if explicitly enabled
@@ -2492,6 +3142,12 @@
                                                 <div className="text-[7.5px] font-normal text-slate-500 font-mono">تراكمي</div>
                                             </th>
                                         )}
+                                        {showShariaExams && (
+                                            <th className="p-1 border border-slate-300 text-center w-24">
+                                                <div>العلوم الشرعية</div>
+                                                <div className="text-[7.5px] font-normal text-slate-500 font-mono">من 100</div>
+                                            </th>
+                                        )}
                                         {showNotes && (
                                             <th className="p-1 border border-slate-300 w-20">الملاحظات</th>
                                         )}
@@ -2597,6 +3253,21 @@
                                                     </span>
                                                 </td>
                                             )}
+                                            {showShariaExams && (
+                                                <td className="p-1 border border-slate-300 text-center text-[8px]">
+                                                    {Array.isArray(item.student.shariaExams) && item.student.shariaExams.length > 0 ? (
+                                                        <div className="flex flex-wrap justify-center gap-0.5">
+                                                            {item.student.shariaExams.map((exam, eIdx) => (
+                                                                <span key={eIdx} className={`px-1 py-0.2 rounded border font-bold whitespace-nowrap ${getShariaScoreBadgeClass(exam.score)}`}>
+                                                                    {exam.subject}: <span className="font-mono font-black">{formatShariaScore(exam.score)}%</span>
+                                                                </span>
+                                                            ))}
+                                                        </div>
+                                                    ) : (
+                                                        <span className="text-slate-400">---</span>
+                                                    )}
+                                                </td>
+                                            )}
                                             {showNotes && (
                                                 <td className="p-1 border border-slate-300 text-[8px] text-slate-600 break-words leading-tight">
                                                     {item.student.notes || '---'}
@@ -2688,6 +3359,20 @@
                                                 compositeProgress={item.metrics.compositeProgress}
                                                 gradeFactor={item.metrics.gradeFactor}
                                             />
+                                        </div>
+                                    )}
+
+                                    {showShariaExams && Array.isArray(item.student.shariaExams) && item.student.shariaExams.length > 0 && (
+                                        <div className="bg-teal-50/70 p-2 rounded-lg border border-teal-200/80 space-y-1">
+                                            <span className="text-[10px] font-bold text-teal-900 block">اختبارات العلوم الشرعية:</span>
+                                            <div className="flex flex-wrap gap-1">
+                                                {item.student.shariaExams.map((exam, eIdx) => (
+                                                    <span key={eIdx} className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold border ${getShariaScoreBadgeClass(exam.score)}`}>
+                                                        <span>{exam.subject}:</span>
+                                                        <span className="font-mono font-black">{formatShariaScore(exam.score)}%</span>
+                                                    </span>
+                                                ))}
+                                            </div>
                                         </div>
                                     )}
 
@@ -2876,6 +3561,28 @@
                                         </table>
                                     </div>
 
+                                    {showShariaExams && Array.isArray(item.student.shariaExams) && item.student.shariaExams.length > 0 && (
+                                        <div className="bg-teal-50 border border-teal-200 p-2.5 rounded-xl text-xs text-teal-950 space-y-1.5">
+                                            <div className="font-bold flex items-center justify-between">
+                                                <div className="flex items-center gap-1.5">
+                                                    <BookOpen size={14} className="text-teal-700" />
+                                                    <span>اختبارات العلوم الشرعية:</span>
+                                                </div>
+                                                <span className="text-[10px] text-teal-700 font-bold">العلامة من 100</span>
+                                            </div>
+                                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                                {item.student.shariaExams.map((exam, eIdx) => (
+                                                    <div key={eIdx} className="flex justify-between items-center bg-white/90 px-2.5 py-1.5 rounded-lg border border-teal-100 text-[11px]">
+                                                        <span className="font-bold text-slate-800">{exam.fullTitle}</span>
+                                                        <span className={`font-mono font-black px-1.5 py-0.5 rounded border text-[10px] ${getShariaScoreBadgeClass(exam.score)}`}>
+                                                            {formatShariaScore(exam.score)}%
+                                                        </span>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </div>
+                                    )}
+
                                     {showNotes && item.student.notes && (
                                         <div className="bg-blue-50 border border-blue-200 p-2.5 rounded-xl text-xs text-blue-900">
                                             <strong>ملاحظات المعلم:</strong> {item.student.notes}
@@ -2948,6 +3655,7 @@
                                     showProgressBars={showProgressBars}
                                     showAttendance={showAttendance}
                                     showNotes={showNotes}
+                                    showShariaExams={showShariaExams}
                                     showSignatures={showSignatures}
                                     layout={layout}
                                 />
@@ -3351,6 +4059,16 @@
                                                         className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 border-slate-300"
                                                     />
                                                     <span>ملاحظات المعلم</span>
+                                                </label>
+
+                                                <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-700 select-none">
+                                                    <input 
+                                                        type="checkbox" 
+                                                        checked={showShariaExams} 
+                                                        onChange={(e) => setShowShariaExams(e.target.checked)} 
+                                                        className="w-4 h-4 rounded text-teal-600 focus:ring-teal-500 border-slate-300"
+                                                    />
+                                                    <span>اختبارات العلوم الشرعية</span>
                                                 </label>
 
                                                 <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-700 select-none">
@@ -3868,12 +4586,18 @@
             const [studentLoginInput, setStudentLoginInput] = useState('');
             const [studentLoginError, setStudentLoginError] = useState('');
 
-            // Core States
-            const [data, setData] = useState(initialData);
-            const [jsonText, setJsonText] = useState(JSON.stringify(initialData, null, 2));
+            // Core States (hydrate immediately from localStorage cache to skip initial loading screen)
+            const initialCachedDataRef = React.useRef(undefined);
+            if (initialCachedDataRef.current === undefined) {
+                initialCachedDataRef.current = loadCachedDashboardData();
+            }
+            const initialCachedData = initialCachedDataRef.current;
+
+            const [data, setData] = useState(() => initialCachedData || initialData);
+            const [jsonText, setJsonText] = useState(() => JSON.stringify(initialCachedData || initialData, null, 2));
             const [jsonError, setJsonError] = useState(null);
             const [isLoading, setIsLoading] = useState(false);
-            const [hasReceivedInitialJson, setHasReceivedInitialJson] = useState(false);
+            const [hasReceivedInitialJson, setHasReceivedInitialJson] = useState(() => Boolean(initialCachedData));
             const [showTroubleshooting, setShowTroubleshooting] = useState(false);
             const [fetchErrorDetail, setFetchErrorDetail] = useState('');
             
@@ -3911,52 +4635,130 @@
             const [newStudentName, setNewStudentName] = useState('');
             const [newStudentGroup, setNewStudentGroup] = useState('صغرى');
 
-            // API Cloud Fetch Sync with Robust Double-parsing
-            const loadLiveData = () => {
-                setIsLoading(true);
-                setFetchErrorDetail('');
-                
-                fetch('https://script.google.com/macros/s/AKfycbzmG715vEE01EX_H6B84U6n542MS08hYH9A_Ze18zt6eJgApsx9HXhtqvRfFKv8obIf/exec')
-                    .then(response => {
-                        if (!response.ok) throw new Error(`خطأ بالطلب البرمجي: ${response.status}`);
-                        return response.text();
-                    })
-                    .then(rawText => {
-                        let parsedPayload;
-                        try {
-                            parsedPayload = JSON.parse(rawText);
-                            if (typeof parsedPayload === 'string') {
-                                parsedPayload = JSON.parse(parsedPayload);
-                            }
-                        } catch (e) {
-                            throw new Error('فشل فك صياغة كود الـ JSON المستلم.');
-                        }
-
-                        if (parsedPayload && parsedPayload.students) {
-                            console.log('🔄 Live data fetched from API:', parsedPayload);
-                            updateMainData(parsedPayload);
-                            setHasReceivedInitialJson(true);
-                            triggerNotification('تم تحديث البيانات المباشرة بنجاح!', 'success');
-                            setFetchErrorDetail('');
-                        } else {
-                            throw new Error('صيغة كائن الـ JSON غير متوافقة.');
-                        }
-                    })
-                    .catch(error => {
-                        console.error('Fetch error:', error);
-                        setFetchErrorDetail(error.message || 'CORS blocker or network issue');
-                        triggerNotification('تعذر جلب البيانات المباشرة. يتم عرض التطبيق بدون بيانات محملة.', 'amber');
-                    })
-                    .finally(() => {
-                        setIsLoading(false);
-                    });
+            // Cloud Fetch Sync: Firestore (primary, fast raw-tables) -> Apps Script fallback
+            const fetchFromAppsScriptFallback = async () => {
+                const response = await fetch(LEGACY_APPS_SCRIPT_URL);
+                if (!response.ok) throw new Error(`خطأ بالطلب البرمجي: ${response.status}`);
+                const rawText = await response.text();
+                let parsedPayload;
+                try {
+                    parsedPayload = JSON.parse(rawText);
+                    if (typeof parsedPayload === 'string') {
+                        parsedPayload = JSON.parse(parsedPayload);
+                    }
+                } catch (e) {
+                    throw new Error('فشل فك صياغة كود الـ JSON المستلم.');
+                }
+                const normalized = normalizeDashboardPayload(parsedPayload);
+                if (!normalized || !Array.isArray(normalized.students)) {
+                    throw new Error('صيغة كائن الـ JSON غير متوافقة.');
+                }
+                return normalized;
             };
 
+            const loadLiveData = async (options = {}) => {
+                const silent = Boolean(options && typeof options === 'object' && options.silent === true);
+                setIsLoading(true);
+                setFetchErrorDetail('');
 
+                try {
+                    let resolvedData = null;
+                    let sourceLabel = 'Firebase';
 
-            // Pull latest cloud changes automatically on bootstrap
+                    // 1. Primary: Cloud Firestore REST API (works everywhere including file:// with zero SDK boot delay)
+                    try {
+                        const rawSheetsPayload = await fetchFromFirestoreRest();
+                        if (rawSheetsPayload && Array.isArray(rawSheetsPayload.sheets) && rawSheetsPayload.sheets.length > 0) {
+                            resolvedData = normalizeDashboardPayload(rawSheetsPayload);
+                            console.log('🔥 Live raw sheets fetched from Firestore REST:', rawSheetsPayload.sheets.length, 'sheets');
+                        }
+                    } catch (restErr) {
+                        console.warn('Firestore REST fetch failed, trying Firebase SDK:', restErr);
+                        try {
+                            const fb = window.HuffathFirebase || (window.HuffathFirebaseReady ? await window.HuffathFirebaseReady : null);
+                            if (fb) {
+                                const rawSheetsPayload = await fb.fetchAllSheets();
+                                if (rawSheetsPayload && Array.isArray(rawSheetsPayload.sheets) && rawSheetsPayload.sheets.length > 0) {
+                                    resolvedData = normalizeDashboardPayload(rawSheetsPayload);
+                                    console.log('🔥 Live raw sheets fetched from Firestore SDK:', rawSheetsPayload.sheets.length, 'sheets');
+                                }
+                            }
+                        } catch (fbErr) {
+                            console.warn('Firestore SDK fetch failed, trying Apps Script fallback:', fbErr);
+                        }
+                    }
+
+                    // 2. Fallback: Legacy / Raw Apps Script Web App (used seamlessly until first Firebase sync)
+                    if (!resolvedData) {
+                        sourceLabel = 'Apps Script';
+                        resolvedData = await fetchFromAppsScriptFallback();
+                        console.log('🔄 Live data fetched from Apps Script fallback:', resolvedData);
+                    }
+
+                    updateMainData(resolvedData);
+                    setHasReceivedInitialJson(true);
+                    if (!silent) {
+                        triggerNotification(`تم تحديث البيانات المباشرة بنجاح (${sourceLabel})!`, 'success');
+                    }
+                    setFetchErrorDetail('');
+                } catch (error) {
+                    console.error('Fetch error:', error);
+                    setFetchErrorDetail(error.message || 'CORS blocker or network issue');
+                    if (!hasReceivedInitialJson) {
+                        triggerNotification('تعذر جلب البيانات المباشرة. يتم عرض التطبيق بدون بيانات محملة.', 'amber');
+                    } else if (!silent) {
+                        triggerNotification('تعذر التحديث الآن — يتم عرض آخر نسخة محفوظة محلياً.', 'amber');
+                    }
+                } finally {
+                    setIsLoading(false);
+                }
+            };
+
+            // Pull latest cloud changes on bootstrap + subscribe to live Firestore updates (race-free)
             useEffect(() => {
-                loadLiveData();
+                loadLiveData({ silent: Boolean(initialCachedData) });
+
+                let unsubscribe = null;
+                let cancelled = false;
+
+                const attachRealtime = (fb) => {
+                    if (!fb || cancelled || unsubscribe) return;
+                    unsubscribe = fb.subscribeToSheets(
+                        (rawPayload, meta) => {
+                            if (cancelled || !rawPayload || !Array.isArray(rawPayload.sheets) || rawPayload.sheets.length === 0) {
+                                return;
+                            }
+                            const processed = normalizeDashboardPayload(rawPayload);
+                            if (processed && Array.isArray(processed.students) && processed.students.length > 0) {
+                                updateMainData(processed);
+                                setHasReceivedInitialJson(true);
+                                setFetchErrorDetail('');
+                                console.log(
+                                    meta?.fromCache ? '⚡ Hydrated from Firestore cache' : '🔥 Live Firestore update applied',
+                                    rawPayload.sheets.length,
+                                    'sheets'
+                                );
+                            }
+                        },
+                        (err) => {
+                            console.warn('Firestore realtime subscription error:', err);
+                        }
+                    );
+                };
+
+                const onFirebaseReady = (evt) => attachRealtime(evt?.detail || window.HuffathFirebase);
+                window.addEventListener('huffath-firebase-ready', onFirebaseReady);
+
+                (async () => {
+                    const fb = window.HuffathFirebase || (window.HuffathFirebaseReady ? await window.HuffathFirebaseReady : null);
+                    if (fb) attachRealtime(fb);
+                })();
+
+                return () => {
+                    cancelled = true;
+                    window.removeEventListener('huffath-firebase-ready', onFirebaseReady);
+                    if (typeof unsubscribe === 'function') unsubscribe();
+                };
             }, []);
 
             // Log data object to console on every load/refresh
@@ -3977,14 +4779,19 @@
                 setData(newData);
                 setJsonText(JSON.stringify(newData, null, 2));
                 setJsonError(null);
+                saveCachedDashboardData(newData);
             };
 
-            // Dynamic live JSON validator
+            // Dynamic live JSON validator (accepts either processed dashboard JSON or raw-sheets JSON)
             const handleJsonTextChange = (text) => {
                 setJsonText(text);
                 try {
                     const parsed = JSON.parse(text);
-                    if (parsed && typeof parsed === 'object') {
+                    const normalized = normalizeDashboardPayload(parsed);
+                    if (normalized) {
+                        setData(normalized);
+                        setJsonError(null);
+                    } else if (parsed && typeof parsed === 'object') {
                         setData(parsed);
                         setJsonError(null);
                     } else {
@@ -4757,6 +5564,36 @@
                                                 </div>
                                                 <span className="font-mono text-[10px] text-rose-600 bg-rose-50 px-2.5 py-1 rounded-lg border border-rose-100/80 self-start sm:self-auto font-bold">
                                                     {warning.date}
+                                                </span>
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
+
+                            {/* Student Sharia Sciences Exams Card */}
+                            {Array.isArray(currentStudent.shariaExams) && currentStudent.shariaExams.length > 0 && (
+                                <div className="bg-teal-50/80 border border-teal-200/80 rounded-2xl p-4 space-y-3">
+                                    <div className="flex items-center justify-between">
+                                        <div className="flex items-center gap-2">
+                                            <BookOpen size={17} className="text-teal-700" />
+                                            <h4 className="text-xs font-black text-teal-950">
+                                                اختبارات العلوم الشرعية ({currentStudent.shariaExams.length})
+                                            </h4>
+                                        </div>
+                                        <span className="text-[10px] bg-teal-100 text-teal-800 border border-teal-200 px-2.5 py-0.5 rounded-full font-black">
+                                            العلامة من 100
+                                        </span>
+                                    </div>
+                                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                                        {currentStudent.shariaExams.map((exam, eIdx) => (
+                                            <div key={eIdx} className="bg-white/95 p-3 rounded-xl border border-teal-100 shadow-2xs flex items-center justify-between gap-2">
+                                                <div className="min-w-0">
+                                                    <span className="text-xs font-black text-slate-800 block truncate">{exam.fullTitle}</span>
+                                                    <span className="text-[10px] text-slate-400 font-bold">من {exam.maxScore}</span>
+                                                </div>
+                                                <span className={`px-2.5 py-1 rounded-xl text-sm font-black font-mono border shrink-0 ${getShariaScoreBadgeClass(exam.score)}`}>
+                                                    {formatShariaScore(exam.score)}%
                                                 </span>
                                             </div>
                                         ))}
@@ -5576,6 +6413,30 @@
                                                         </div>
                                                     </div>
 
+                                                    {/* Sharia Sciences Exams Section */}
+                                                    {Array.isArray(student.shariaExams) && student.shariaExams.length > 0 && (
+                                                        <div className="mb-4">
+                                                            <div className="flex justify-between items-center text-xs text-slate-400 mb-2 font-semibold">
+                                                                <div className="flex items-center gap-1">
+                                                                    <BookOpen size={13} className="text-teal-600" />
+                                                                    <span className="text-teal-700 font-bold">اختبارات العلوم الشرعية</span>
+                                                                </div>
+                                                            </div>
+                                                            <div className="flex flex-wrap gap-1.5 bg-teal-50/40 rounded-2xl p-2.5 border border-teal-100/60">
+                                                                {student.shariaExams.map((exam, eIdx) => (
+                                                                    <span
+                                                                        key={eIdx}
+                                                                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-xl text-[11px] font-black border ${getShariaScoreBadgeClass(exam.score)}`}
+                                                                        title={`${exam.fullTitle}: ${formatShariaScore(exam.score)} / ${exam.maxScore}`}
+                                                                    >
+                                                                        <span>{exam.subject}:</span>
+                                                                        <span className="font-mono">{formatShariaScore(exam.score)}%</span>
+                                                                    </span>
+                                                                ))}
+                                                            </div>
+                                                        </div>
+                                                    )}
+
                                                     {/* Points Section (All-time points) */}
                                                     <div>
                                                         {(() => {
@@ -5739,6 +6600,7 @@
                                                             <ArrowUpDown size={11} className={sortBy.startsWith('attendance-') ? 'text-indigo-600' : 'text-slate-300'} />
                                                         </div>
                                                     </th>
+                                                    <th className="px-4 py-3 font-black text-slate-700 text-xs text-right">العلوم الشرعية</th>
                                                 </tr>
                                             </thead>
                                             <tbody>
@@ -5862,6 +6724,24 @@
                                                                 <span className="px-2 py-1 bg-blue-50 text-blue-700 rounded-lg text-xs font-black border border-blue-100/50">
                                                                     {attendedDays}/{expectedDays}
                                                                 </span>
+                                                            </td>
+                                                            <td className="px-4 py-3">
+                                                                {Array.isArray(student.shariaExams) && student.shariaExams.length > 0 ? (
+                                                                    <div className="flex flex-wrap gap-1">
+                                                                        {student.shariaExams.map((exam, eIdx) => (
+                                                                            <span
+                                                                                key={eIdx}
+                                                                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg text-[10px] font-black border whitespace-nowrap ${getShariaScoreBadgeClass(exam.score)}`}
+                                                                                title={`${exam.fullTitle}: ${formatShariaScore(exam.score)} / ${exam.maxScore}`}
+                                                                            >
+                                                                                <span>{exam.subject}</span>
+                                                                                <span className="font-mono">{formatShariaScore(exam.score)}%</span>
+                                                                            </span>
+                                                                        ))}
+                                                                    </div>
+                                                                ) : (
+                                                                    <span className="text-slate-300 text-xs font-bold">---</span>
+                                                                )}
                                                             </td>
                                                         </tr>
                                                     );
@@ -6035,6 +6915,35 @@
                                                             </div>
                                                             <span className="font-mono text-[10px] text-rose-600 bg-rose-50 px-2.5 py-1 rounded-lg border border-rose-100/80 self-start sm:self-auto font-bold">
                                                                 {warning.date}
+                                                            </span>
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            </div>
+                                        )}
+
+                                        {Array.isArray(selectedStudent.shariaExams) && selectedStudent.shariaExams.length > 0 && (
+                                            <div className="p-4 bg-teal-50/80 border border-teal-200/80 rounded-2xl space-y-3">
+                                                <div className="flex items-center justify-between">
+                                                    <div className="flex items-center gap-2">
+                                                        <BookOpen size={17} className="text-teal-700" />
+                                                        <h4 className="text-xs font-black text-teal-950">
+                                                            اختبارات العلوم الشرعية ({selectedStudent.shariaExams.length})
+                                                        </h4>
+                                                    </div>
+                                                    <span className="text-[10px] bg-teal-100 text-teal-800 border border-teal-200 px-2.5 py-0.5 rounded-full font-black">
+                                                        العلامة من 100
+                                                    </span>
+                                                </div>
+                                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                                                    {selectedStudent.shariaExams.map((exam, eIdx) => (
+                                                        <div key={eIdx} className="bg-white/95 p-3 rounded-xl border border-teal-100 shadow-2xs flex items-center justify-between gap-2">
+                                                            <div className="min-w-0">
+                                                                <span className="text-xs font-black text-slate-800 block truncate">{exam.fullTitle}</span>
+                                                                <span className="text-[10px] text-slate-400 font-bold">من {exam.maxScore}</span>
+                                                            </div>
+                                                            <span className={`px-2.5 py-1 rounded-xl text-sm font-black font-mono border shrink-0 ${getShariaScoreBadgeClass(exam.score)}`}>
+                                                                {formatShariaScore(exam.score)}%
                                                             </span>
                                                         </div>
                                                     ))}
