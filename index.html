@@ -1056,7 +1056,8 @@
             'pointslog',
             'warnings',
             'fajr',
-            'اختبارات العلوم الشرعية'
+            'اختبارات العلوم الشرعية',
+            'إنجاز المواد الشرعية'
         ]);
 
         const loadCachedDashboardData = () => {
@@ -1435,6 +1436,51 @@
             return map;
         };
 
+        const parseRawShariaCurriculum = (sheet) => {
+            if (!sheet || !Array.isArray(sheet.rows) || sheet.rows.length < 2) {
+                return { groups: [], rows: [] };
+            }
+            const headerRow = sheet.rows[0] || [];
+            const groupCols = [];
+            for (let col = 1; col < headerRow.length; col++) {
+                const rawGroup = headerRow[col] !== null && headerRow[col] !== undefined ? headerRow[col].toString().trim() : '';
+                if (!rawGroup) continue;
+                groupCols.push({ col, groupName: rawGroup });
+            }
+            if (groupCols.length === 0) return { groups: [], rows: [] };
+
+            const rows = [];
+            sheet.rows.slice(1).forEach((row) => {
+                if (!Array.isArray(row) || !row[0]) return;
+                const subject = row[0].toString().trim();
+                if (!subject) return;
+
+                const byGroup = {};
+                groupCols.forEach(({ col, groupName }) => {
+                    const val = row[col] !== null && row[col] !== undefined ? row[col].toString().trim() : '';
+                    byGroup[groupName] = val;
+                });
+
+                rows.push({ subject, byGroup });
+            });
+
+            return {
+                groups: groupCols.map((g) => g.groupName),
+                rows
+            };
+        };
+
+        const matchCurriculumGroupName = (studentGroup, curriculumGroups) => {
+            if (!studentGroup || !Array.isArray(curriculumGroups) || curriculumGroups.length === 0) return null;
+            const normStudent = normalizeArabicStudentName(studentGroup);
+            const exact = curriculumGroups.find((g) => normalizeArabicStudentName(g) === normStudent);
+            if (exact) return exact;
+            return curriculumGroups.find((g) => {
+                const normG = normalizeArabicStudentName(g);
+                return normG && (normStudent.includes(normG) || normG.includes(normStudent));
+            }) || null;
+        };
+
         const isFajrChecked = (val) => {
             if (val === true || val === 1) return true;
             if (typeof val === 'string') {
@@ -1582,6 +1628,11 @@
                 sheets.find((s) => (s.name || '').includes('العلوم الشرعية')) ||
                 null;
             const shariaExamsMap = parseRawShariaExamsMap(shariaSheet, resolveStudentName);
+            const shariaCurriculumSheet =
+                findRawSheetByName(sheets, 'إنجاز المواد الشرعية') ||
+                sheets.find((s) => (s.name || '').includes('المواد الشرعية')) ||
+                null;
+            const shariaCurriculum = parseRawShariaCurriculum(shariaCurriculumSheet);
 
             const students = [];
             let currentId = 1;
@@ -1664,6 +1715,7 @@
                 generatedAt: rawPayload?.generatedAt || new Date().toISOString(),
                 version: 6,
                 settings,
+                shariaCurriculum,
                 students
             };
         };
@@ -1684,6 +1736,10 @@
             "version": 5,
             "settings": {
                 "ShowPointsForStudent": false
+            },
+            "shariaCurriculum": {
+                "groups": [],
+                "rows": []
             },
             "students": []
         };
@@ -2538,6 +2594,8 @@
             showAttendance = true,
             showNotes = true,
             showShariaExams = true,
+            showShariaCurriculum = true,
+            shariaCurriculum = null,
             showSignatures = true
         }) => {
             if (!item) return null;
@@ -2766,6 +2824,43 @@
                         </div>
                     )}
 
+                    {/* Sharia Curriculum (إنجاز المواد الشرعية) */}
+                    {showShariaCurriculum && shariaCurriculum && Array.isArray(shariaCurriculum.rows) && shariaCurriculum.rows.length > 0 && (() => {
+                        const matchedGroup = matchCurriculumGroupName(item.student.group || item.student.level || '', shariaCurriculum.groups);
+                        const displayGroups = matchedGroup ? [matchedGroup] : shariaCurriculum.groups;
+                        const activeRows = shariaCurriculum.rows.filter((r) =>
+                            displayGroups.some((g) => r.byGroup && r.byGroup[g])
+                        );
+                        if (activeRows.length === 0) return null;
+
+                        return (
+                            <div className="bg-emerald-50/70 border border-emerald-200 p-2.5 rounded-xl text-xs text-emerald-950 space-y-1.5">
+                                <div className="font-bold flex items-center justify-between">
+                                    <div className="flex items-center gap-1.5">
+                                        <BookMarked size={14} className="text-emerald-700" />
+                                        <span>إنجاز المواد الشرعية{matchedGroup ? ` (${matchedGroup})` : ''}:</span>
+                                    </div>
+                                </div>
+                                <div className="space-y-1">
+                                    {activeRows.map((row, rIdx) => (
+                                        <div key={rIdx} className="bg-white/90 px-2.5 py-1.5 rounded-lg border border-emerald-100 text-[11px] flex flex-col gap-0.5">
+                                            <span className="font-black text-emerald-900">{row.subject}:</span>
+                                            {displayGroups.length === 1 ? (
+                                                <span className="text-slate-700 font-medium">{row.byGroup[displayGroups[0]]}</span>
+                                            ) : (
+                                                <div className="space-y-0.5 text-slate-700 font-medium">
+                                                    {displayGroups.map((g) => row.byGroup[g] ? (
+                                                        <div key={g}><span className="font-bold text-slate-800">{g}:</span> {row.byGroup[g]}</div>
+                                                    ) : null)}
+                                                </div>
+                                            )}
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                        );
+                    })()}
+
                     {/* Teacher Notes */}
                     {showNotes && item.student.notes && (
                         <div className="bg-blue-50 border border-blue-200 p-2.5 rounded-xl text-xs text-blue-900">
@@ -2830,6 +2925,7 @@
             allAvailableDates = [],
             initialStartDate = '',
             initialEndDate = '',
+            shariaCurriculum = null,
             triggerNotification = () => {}
         }) => {
             if (!isOpen) return null;
@@ -2858,6 +2954,7 @@
             const [showAttendance, setShowAttendance] = useState(true);
             const [showNotes, setShowNotes] = useState(true);
             const [showShariaExams, setShowShariaExams] = useState(true);
+            const [showShariaCurriculum, setShowShariaCurriculum] = useState(true);
             const [showSummaryCards, setShowSummaryCards] = useState(true);
             const [showSignatures, setShowSignatures] = useState(true);
             const [separatePages, setSeparatePages] = useState(false); // Only page break per student in detailed if explicitly enabled
@@ -3801,6 +3898,37 @@
                             ))}
                         </div>
                     )}
+
+                    {showShariaCurriculum && shariaCurriculum && Array.isArray(shariaCurriculum.rows) && shariaCurriculum.rows.length > 0 && (
+                        <div className="mt-4 bg-emerald-50/50 border border-emerald-200 rounded-2xl p-4 print-avoid-break">
+                            <div className="flex items-center gap-2 mb-3">
+                                <BookMarked size={16} className="text-emerald-700" />
+                                <h4 className="text-xs font-black text-emerald-950">إنجاز المواد الشرعية (المنهج)</h4>
+                            </div>
+                            <table className="w-full text-right border-collapse text-xs border border-emerald-200 bg-white">
+                                <thead>
+                                    <tr className="bg-emerald-100/70 text-emerald-950 font-black">
+                                        <th className="p-2 border border-emerald-200 w-28">المادة</th>
+                                        {shariaCurriculum.groups.map((grp) => (
+                                            <th key={grp} className="p-2 border border-emerald-200">{grp}</th>
+                                        ))}
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {shariaCurriculum.rows.map((row, idx) => (
+                                        <tr key={idx} className="border-t border-emerald-100">
+                                            <td className="p-2 border border-emerald-200 font-black text-slate-800">{row.subject}</td>
+                                            {shariaCurriculum.groups.map((grp) => (
+                                                <td key={grp} className="p-2 border border-emerald-200 text-slate-700 font-medium">
+                                                    {row.byGroup?.[grp] || '—'}
+                                                </td>
+                                            ))}
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
                 </div>
             );
 
@@ -3848,6 +3976,8 @@
                                     showAttendance={showAttendance}
                                     showNotes={showNotes}
                                     showShariaExams={showShariaExams}
+                                    showShariaCurriculum={showShariaCurriculum}
+                                    shariaCurriculum={shariaCurriculum}
                                     showSignatures={showSignatures}
                                     layout={layout}
                                 />
@@ -4251,6 +4381,16 @@
                                                         className="w-4 h-4 rounded text-teal-600 focus:ring-teal-500 border-slate-300"
                                                     />
                                                     <span>اختبارات العلوم الشرعية</span>
+                                                </label>
+
+                                                <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-700 select-none">
+                                                    <input 
+                                                        type="checkbox" 
+                                                        checked={showShariaCurriculum} 
+                                                        onChange={(e) => setShowShariaCurriculum(e.target.checked)} 
+                                                        className="w-4 h-4 rounded text-emerald-600 focus:ring-emerald-500 border-slate-300"
+                                                    />
+                                                    <span>إنجاز المواد الشرعية (المنهج)</span>
                                                 </label>
 
                                                 <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-700 select-none">
@@ -4908,6 +5048,52 @@
                             </table>
                         </div>
                     )}
+                </div>
+            );
+        };
+
+
+        const ShariaCurriculumCard = ({ curriculum }) => {
+            if (!curriculum || !Array.isArray(curriculum.rows) || curriculum.rows.length === 0) {
+                return null;
+            }
+            return (
+                <div className="bg-white rounded-3xl border border-slate-100 shadow-sm overflow-hidden">
+                    <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between gap-2 bg-gradient-to-l from-emerald-50/70 to-white">
+                        <div className="flex items-center gap-2.5">
+                            <div className="p-2 rounded-xl bg-emerald-50 text-emerald-600 border border-emerald-100">
+                                <BookMarked size={18} />
+                            </div>
+                            <div>
+                                <h4 className="text-sm font-black text-slate-900">إنجاز المواد الشرعية (المنهج)</h4>
+                                <p className="text-[11px] text-slate-400 font-semibold">المنهج المقرر لكل حلقة</p>
+                            </div>
+                        </div>
+                    </div>
+                    <div className="overflow-x-auto">
+                        <table className="w-full text-right border-collapse">
+                            <thead>
+                                <tr className="bg-slate-50/80 text-[11px] font-black text-slate-500">
+                                    <th className="px-4 py-2.5 w-32 border-b border-slate-100">المادة</th>
+                                    {curriculum.groups.map((grp) => (
+                                        <th key={grp} className="px-4 py-2.5 border-b border-slate-100">{grp}</th>
+                                    ))}
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {curriculum.rows.map((row, idx) => (
+                                    <tr key={idx} className="border-t border-slate-100 hover:bg-slate-50/70 transition-colors">
+                                        <td className="px-4 py-3 text-xs sm:text-sm font-black text-slate-900 whitespace-nowrap">{row.subject}</td>
+                                        {curriculum.groups.map((grp) => (
+                                            <td key={grp} className="px-4 py-3 text-xs text-slate-700 font-medium">
+                                                {row.byGroup?.[grp] || <span className="text-slate-300">—</span>}
+                                            </td>
+                                        ))}
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
                 </div>
             );
         };
@@ -6589,6 +6775,9 @@
                                     onToggleShowAll={() => setShowAllFajrLeaderboard(prev => !prev)}
                                 />
 
+                                {/* --- SHARIA CURRICULUM (ADMIN VIEW ONLY) --- */}
+                                <ShariaCurriculumCard curriculum={data.shariaCurriculum} />
+
                                 {/* --- SEARCH, DYNAMIC DATE FILTER, SORT BAR --- */}
                                 <div className="bg-white p-4 rounded-2xl border border-slate-100 shadow-sm flex flex-col xl:flex-row items-stretch xl:items-center justify-between gap-4">
                                     
@@ -7900,6 +8089,7 @@
                         allAvailableDates={allAvailableDates}
                         initialStartDate={startDate}
                         initialEndDate={endDate}
+                        shariaCurriculum={data.shariaCurriculum}
                         triggerNotification={triggerNotification}
                     />
 
