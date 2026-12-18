@@ -977,7 +977,7 @@
         // ==========================================
         // LOCAL CACHE & RAW GOOGLE SHEETS PROCESSOR
         // ==========================================
-        const HUFFATH_CACHE_KEY = 'huffath_dashboard_cache_v3';
+        const HUFFATH_CACHE_KEY = 'huffath_dashboard_cache_v4';
         const FIRESTORE_PROJECT_ID = 'huffath-forqan-2026';
         const FIRESTORE_REST_BASE = `https://firestore.googleapis.com/v1/projects/${FIRESTORE_PROJECT_ID}/databases/(default)/documents`;
         const LEGACY_APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbzmG715vEE01EX_H6B84U6n542MS08hYH9A_Ze18zt6eJgApsx9HXhtqvRfFKv8obIf/exec';
@@ -1057,7 +1057,8 @@
             'warnings',
             'fajr',
             'اختبارات العلوم الشرعية',
-            'إنجاز المواد الشرعية'
+            'إنجاز المواد الشرعية',
+            'نادي القراءة'
         ]);
 
         const loadCachedDashboardData = () => {
@@ -1561,6 +1562,97 @@
             return list;
         };
 
+        const parseReadingClubHeaderDate = (rawVal) => {
+            if (isIsoDateCell(rawVal)) {
+                return normalizeSheetDateString(rawVal);
+            }
+            if (typeof rawVal !== 'string') return '';
+            const trimmed = rawVal.trim();
+            if (!trimmed) return '';
+            const parsed = new Date(trimmed);
+            if (isNaN(parsed.getTime())) return '';
+            const y = parsed.getFullYear();
+            const m = String(parsed.getMonth() + 1).padStart(2, '0');
+            const d = String(parsed.getDate()).padStart(2, '0');
+            return `${y}-${m}-${d}`;
+        };
+
+        const parseRawReadingClubMap = (sheet, resolveStudentName) => {
+            if (!sheet || !Array.isArray(sheet.rows) || sheet.rows.length < 2) return {};
+            const row1 = sheet.rows[0];
+            if (!Array.isArray(row1)) return {};
+
+            // Skip column A (index 0: name) and column B (index 1: sheet-calculated amount)
+            const dates = [];
+            for (let colIndex = 2; colIndex < row1.length; colIndex++) {
+                const isoDate = parseReadingClubHeaderDate(row1[colIndex]);
+                if (isoDate) {
+                    dates.push({ date: isoDate, colIndex });
+                }
+            }
+            dates.sort((a, b) => a.date.localeCompare(b.date));
+            if (dates.length === 0) return {};
+
+            // Filter out footer/summary rows such as "Start Date" and "End Date" (rows 17-18)
+            const studentRows = sheet.rows.slice(1).filter((row) => {
+                if (!Array.isArray(row) || !row[0]) return false;
+                const rawName = row[0].toString().trim();
+                if (!rawName || /^(start|end)\s*date$/i.test(rawName)) return false;
+                return dates.some((d) => {
+                    const cell = row[d.colIndex];
+                    return typeof cell === 'boolean' || (typeof cell === 'string' && cell.trim() !== '') || typeof cell === 'number';
+                });
+            });
+            if (studentRows.length === 0) return {};
+
+            // Determine the latest date column that has at least one recorded checkmark
+            let latestRecordedIdx = -1;
+            for (let i = dates.length - 1; i >= 0; i--) {
+                const colIdx = dates[i].colIndex;
+                const anyChecked = studentRows.some((row) => isFajrChecked(row[colIdx]));
+                if (anyChecked) {
+                    latestRecordedIdx = i;
+                    break;
+                }
+            }
+
+            const PENALTY_PER_MISSED_DAY = 0.5;
+            const map = {};
+
+            studentRows.forEach((row) => {
+                const rawName = row[0].toString().trim();
+                const key = resolveStudentName ? (resolveStudentName(rawName, 'نادي القراءة') || rawName) : rawName;
+
+                let readDays = 0;
+                let missedDays = 0;
+                const days = dates.map((d, idx) => {
+                    const checked = isFajrChecked(row[d.colIndex]);
+                    const isRecorded = idx <= latestRecordedIdx;
+                    let status = 'upcoming';
+                    if (checked) {
+                        status = 'read';
+                        readDays++;
+                    } else if (isRecorded) {
+                        status = 'missed';
+                        missedDays++;
+                    }
+                    return { date: d.date, status };
+                });
+
+                const penaltyAmount = Number((missedDays * PENALTY_PER_MISSED_DAY).toFixed(2));
+                map[key] = {
+                    readDays,
+                    missedDays,
+                    totalRecordedDays: latestRecordedIdx >= 0 ? latestRecordedIdx + 1 : 0,
+                    penaltyAmount,
+                    latestRecordedDate: latestRecordedIdx >= 0 ? dates[latestRecordedIdx].date : null,
+                    days
+                };
+            });
+
+            return map;
+        };
+
         const parseRawDateMap = (sheet) => {
             if (!sheet || !Array.isArray(sheet.rows) || sheet.rows.length < 1) return [];
             const row1 = sheet.rows[0];
@@ -1633,6 +1725,11 @@
                 sheets.find((s) => (s.name || '').includes('المواد الشرعية')) ||
                 null;
             const shariaCurriculum = parseRawShariaCurriculum(shariaCurriculumSheet);
+            const readingClubSheet =
+                findRawSheetByName(sheets, 'نادي القراءة') ||
+                sheets.find((s) => (s.name || '').includes('نادي القراءة')) ||
+                null;
+            const readingClubMap = parseRawReadingClubMap(readingClubSheet, resolveStudentName);
 
             const students = [];
             let currentId = 1;
@@ -1657,6 +1754,7 @@
                         warningsLog: warningsMap[trimmedName] || warningsMap[name] || [],
                         fajrStreak: fajrMap[trimmedName] ?? fajrMap[name] ?? 0,
                         shariaExams: shariaExamsMap[trimmedName] || shariaExamsMap[name] || [],
+                        readingClub: readingClubMap[trimmedName] || readingClubMap[name] || null,
                         history: []
                     };
 
@@ -4898,6 +4996,194 @@
 
 
         // ==========================================
+        // READING CLUB CALENDAR & PENALTY COMPONENT
+        // ==========================================
+        const READING_CLUB_MONTH_NAMES_AR = [
+            'يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو',
+            'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'
+        ];
+        const READING_CLUB_WEEKDAYS_AR = ['السبت', 'الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة'];
+
+        const ReadingClubCalendarCard = ({ readingClub }) => {
+            if (!readingClub || !Array.isArray(readingClub.days) || readingClub.days.length === 0) {
+                return null;
+            }
+
+            const { readDays = 0, missedDays = 0, penaltyAmount = 0, days = [] } = readingClub;
+            const dayStatusByDate = new Map();
+            const monthKeys = [];
+            const seenMonths = new Set();
+
+            days.forEach((entry) => {
+                if (!entry || !entry.date) return;
+                dayStatusByDate.set(entry.date, entry.status);
+                const ym = entry.date.slice(0, 7);
+                if (!seenMonths.has(ym)) {
+                    seenMonths.add(ym);
+                    monthKeys.push(ym);
+                }
+            });
+
+            const formattedAmount = Number(penaltyAmount || 0).toFixed(2);
+            const hasPenalty = penaltyAmount > 0;
+
+            return (
+                <div className="bg-gradient-to-l from-emerald-50/70 via-white to-slate-50/60 border border-emerald-200/80 rounded-2xl p-5 shadow-xs space-y-4">
+                    {/* Header & Penalty Summary */}
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                        <div className="flex items-center gap-3.5">
+                            <div className="w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 border bg-emerald-600 text-white border-emerald-500 shadow-md shadow-emerald-600/20">
+                                <BookOpen size={22} />
+                            </div>
+                            <div>
+                                <div className="flex items-center gap-2 flex-wrap">
+                                    <h4 className="text-sm font-black text-slate-900">تقويم نادي القراءة</h4>
+                                    <span className="text-[10px] bg-emerald-100 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded-full font-black">
+                                        {days[0].date} — {readingClub.latestRecordedDate || days[days.length - 1].date}
+                                    </span>
+                                </div>
+                                <p className="text-xs text-slate-500 font-semibold mt-0.5">
+                                    غرامة عدم القراءة: <span className="font-mono font-bold text-slate-700">0.50</span> دينار عن كل يوم تقصير
+                                </p>
+                            </div>
+                        </div>
+
+                        <div className="flex items-center gap-2.5 flex-wrap justify-end">
+                            <div className="bg-emerald-50 border border-emerald-200 px-3 py-1.5 rounded-xl text-center min-w-[78px]">
+                                <span className="text-base font-black font-mono text-emerald-700 block leading-none">{readDays}</span>
+                                <span className="text-[10px] font-bold text-emerald-800 mt-1 block">أيام القراءة</span>
+                            </div>
+                            <div className="bg-rose-50 border border-rose-200 px-3 py-1.5 rounded-xl text-center min-w-[78px]">
+                                <span className="text-base font-black font-mono text-rose-700 block leading-none">{missedDays}</span>
+                                <span className="text-[10px] font-bold text-rose-800 mt-1 block">أيام التقصير</span>
+                            </div>
+                            <div className={`px-4 py-2 rounded-2xl border shadow-xs text-center min-w-[125px] ${
+                                hasPenalty
+                                    ? 'bg-rose-600 text-white border-rose-500 shadow-rose-600/20'
+                                    : 'bg-emerald-600 text-white border-emerald-500 shadow-emerald-600/20'
+                            }`}>
+                                <span className="text-xl font-black font-mono block leading-none">{formattedAmount}</span>
+                                <span className="text-[10px] font-bold mt-1 block opacity-95">
+                                    {hasPenalty ? 'دينار مستحق للدفع' : 'دينار (لا توجد غرامة)'}
+                                </span>
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* Monthly Calendar Grids */}
+                    <div className={`grid grid-cols-1 ${monthKeys.length > 1 ? 'lg:grid-cols-2' : ''} gap-4`}>
+                        {monthKeys.map((ym) => {
+                            const [yearStr, monthStr] = ym.split('-');
+                            const year = Number(yearStr);
+                            const month = Number(monthStr);
+                            const monthName = `${READING_CLUB_MONTH_NAMES_AR[month - 1] || monthStr} ${year}`;
+                            const daysInMonth = new Date(year, month, 0).getDate();
+                            const firstDayOffset = (new Date(year, month - 1, 1).getDay() + 1) % 7;
+
+                            const cells = [];
+                            for (let i = 0; i < firstDayOffset; i++) {
+                                cells.push(null);
+                            }
+                            for (let dayNum = 1; dayNum <= daysInMonth; dayNum++) {
+                                const iso = `${ym}-${String(dayNum).padStart(2, '0')}`;
+                                cells.push({
+                                    dayNum,
+                                    iso,
+                                    status: dayStatusByDate.get(iso) || null
+                                });
+                            }
+
+                            return (
+                                <div key={ym} className="bg-white rounded-2xl border border-slate-200/80 p-3.5 shadow-2xs">
+                                    <div className="flex items-center justify-between mb-3">
+                                        <span className="text-xs font-black text-slate-800 flex items-center gap-1.5">
+                                            <Calendar size={14} className="text-emerald-600" />
+                                            <span>{monthName}</span>
+                                        </span>
+                                    </div>
+                                    <div className="grid grid-cols-7 gap-1.5 mb-1.5">
+                                        {READING_CLUB_WEEKDAYS_AR.map((wd) => (
+                                            <div key={wd} className="text-center text-[10px] font-bold text-slate-400 py-0.5">
+                                                {wd}
+                                            </div>
+                                        ))}
+                                    </div>
+                                    <div className="grid grid-cols-7 gap-1.5">
+                                        {cells.map((cell, idx) => {
+                                            if (!cell) {
+                                                return <div key={`empty-${idx}`} className="h-9 rounded-lg" />;
+                                            }
+                                            const { dayNum, iso, status } = cell;
+                                            if (status === 'read') {
+                                                return (
+                                                    <div
+                                                        key={iso}
+                                                        title={`${iso} — تمّت القراءة`}
+                                                        className="h-9 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 flex flex-col items-center justify-center leading-none"
+                                                    >
+                                                        <span className="text-[11px] font-black font-mono">{dayNum}</span>
+                                                        <Check size={10} className="text-emerald-600 mt-0.5" />
+                                                    </div>
+                                                );
+                                            }
+                                            if (status === 'missed') {
+                                                return (
+                                                    <div
+                                                        key={iso}
+                                                        title={`${iso} — لم يقرأ (غرامة 0.50 دينار)`}
+                                                        className="h-9 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 flex flex-col items-center justify-center leading-none"
+                                                    >
+                                                        <span className="text-[11px] font-black font-mono">{dayNum}</span>
+                                                        <X size={10} className="text-rose-600 mt-0.5" />
+                                                    </div>
+                                                );
+                                            }
+                                            if (status === 'upcoming') {
+                                                return (
+                                                    <div
+                                                        key={iso}
+                                                        title={`${iso} — قادم / لم يُسجّل بعد`}
+                                                        className="h-9 rounded-xl bg-slate-50 border border-dashed border-slate-200 text-slate-400 flex items-center justify-center"
+                                                    >
+                                                        <span className="text-[11px] font-bold font-mono">{dayNum}</span>
+                                                    </div>
+                                                );
+                                            }
+                                            return (
+                                                <div
+                                                    key={iso}
+                                                    className="h-9 rounded-xl text-slate-300 flex items-center justify-center"
+                                                >
+                                                    <span className="text-[10px] font-mono">{dayNum}</span>
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+                            );
+                        })}
+                    </div>
+
+                    {/* Legend */}
+                    <div className="flex items-center flex-wrap gap-4 pt-1 text-[11px] font-bold text-slate-600">
+                        <span className="inline-flex items-center gap-1.5">
+                            <span className="w-3 h-3 rounded bg-emerald-100 border border-emerald-300 inline-block" />
+                            تمّت القراءة
+                        </span>
+                        <span className="inline-flex items-center gap-1.5">
+                            <span className="w-3 h-3 rounded bg-rose-100 border border-rose-300 inline-block" />
+                            لم يقرأ (0.50 دينار)
+                        </span>
+                        <span className="inline-flex items-center gap-1.5">
+                            <span className="w-3 h-3 rounded bg-slate-50 border border-dashed border-slate-300 inline-block" />
+                            قادم / لم يُسجّل بعد
+                        </span>
+                    </div>
+                </div>
+            );
+        };
+
+        // ==========================================
         // FAJR STREAK & LEADERBOARD COMPONENTS
         // ==========================================
         const getFajrPlacementBadgeClass = (placement) => {
@@ -6143,6 +6429,11 @@
                                 currentStudentId={currentStudent.id}
                                 maxTop={5}
                             />
+
+                            {/* Reading Club Calendar & Penalty (Only for members of نادي القراءة) */}
+                            {currentStudent.readingClub && (
+                                <ReadingClubCalendarCard readingClub={currentStudent.readingClub} />
+                            )}
 
                             {/* Student All-time Points Summary Banner & Paper Currency Due Card (Controlled by settings.ShowPointsForStudent) */}
                             {showPointsForStudent && studentPts && (() => {
@@ -7571,6 +7862,11 @@
                                                     ))}
                                                 </div>
                                             </div>
+                                        )}
+
+                                        {/* Reading Club Calendar & Penalty (Only for members of نادي القراءة) */}
+                                        {selectedStudent.readingClub && (
+                                            <ReadingClubCalendarCard readingClub={selectedStudent.readingClub} />
                                         )}
 
                                         {/* Student All-time Points Summary Banner & Admin Money Due KPI */}
