@@ -5446,9 +5446,10 @@
             const [newStudentName, setNewStudentName] = useState('');
             const [newStudentGroup, setNewStudentGroup] = useState('صغرى');
 
-            // Cloud Fetch Sync: Firestore (primary, fast raw-tables) -> Apps Script fallback
+            // Cloud Fetch Sync: Firestore (primary, fast raw-tables) -> Apps Script fallback (or direct Google Sheets when preferLiveSheet is set)
             const fetchFromAppsScriptFallback = async () => {
-                const response = await fetch(LEGACY_APPS_SCRIPT_URL);
+                const separator = LEGACY_APPS_SCRIPT_URL.includes('?') ? '&' : '?';
+                const response = await fetch(`${LEGACY_APPS_SCRIPT_URL}${separator}t=${Date.now()}`);
                 if (!response.ok) throw new Error(`خطأ بالطلب البرمجي: ${response.status}`);
                 const rawText = await response.text();
                 let parsedPayload;
@@ -5468,7 +5469,9 @@
             };
 
             const loadLiveData = async (options = {}) => {
-                const silent = Boolean(options && typeof options === 'object' && options.silent === true);
+                const isOptionsObj = options && typeof options === 'object' && !('nativeEvent' in options);
+                const silent = Boolean(isOptionsObj && options.silent === true);
+                const preferLiveSheet = Boolean(isOptionsObj && options.preferLiveSheet === true);
                 setIsLoading(true);
                 setFetchErrorDetail('');
 
@@ -5476,31 +5479,45 @@
                     let resolvedData = null;
                     let sourceLabel = 'Firebase';
 
-                    // 1. Primary: Cloud Firestore REST API (works everywhere including file:// with zero SDK boot delay)
-                    try {
-                        const rawSheetsPayload = await fetchFromFirestoreRest();
-                        if (rawSheetsPayload && Array.isArray(rawSheetsPayload.sheets) && rawSheetsPayload.sheets.length > 0) {
-                            resolvedData = normalizeDashboardPayload(rawSheetsPayload);
-                            console.log('🔥 Live raw sheets fetched from Firestore REST:', rawSheetsPayload.sheets.length, 'sheets');
-                        }
-                    } catch (restErr) {
-                        console.warn('Firestore REST fetch failed, trying Firebase SDK:', restErr);
+                    // When the user explicitly clicks Refresh, fetch directly from Google Sheets first for instant updates
+                    if (preferLiveSheet) {
                         try {
-                            const fb = window.HuffathFirebase || (window.HuffathFirebaseReady ? await window.HuffathFirebaseReady : null);
-                            if (fb) {
-                                const rawSheetsPayload = await fb.fetchAllSheets();
-                                if (rawSheetsPayload && Array.isArray(rawSheetsPayload.sheets) && rawSheetsPayload.sheets.length > 0) {
-                                    resolvedData = normalizeDashboardPayload(rawSheetsPayload);
-                                    console.log('🔥 Live raw sheets fetched from Firestore SDK:', rawSheetsPayload.sheets.length, 'sheets');
-                                }
+                            sourceLabel = 'Google Sheets (مباشر)';
+                            resolvedData = await fetchFromAppsScriptFallback();
+                            console.log('⚡ Instant live data fetched directly from Google Sheets:', resolvedData);
+                        } catch (sheetErr) {
+                            console.warn('Direct Google Sheets fetch failed, falling back to Firebase:', sheetErr);
+                            sourceLabel = 'Firebase';
+                        }
+                    }
+
+                    // 1. Primary (or fallback when direct sheet fetch fails): Cloud Firestore REST API (works everywhere including file:// with zero SDK boot delay)
+                    if (!resolvedData) {
+                        try {
+                            const rawSheetsPayload = await fetchFromFirestoreRest();
+                            if (rawSheetsPayload && Array.isArray(rawSheetsPayload.sheets) && rawSheetsPayload.sheets.length > 0) {
+                                resolvedData = normalizeDashboardPayload(rawSheetsPayload);
+                                console.log('🔥 Live raw sheets fetched from Firestore REST:', rawSheetsPayload.sheets.length, 'sheets');
                             }
-                        } catch (fbErr) {
-                            console.warn('Firestore SDK fetch failed, trying Apps Script fallback:', fbErr);
+                        } catch (restErr) {
+                            console.warn('Firestore REST fetch failed, trying Firebase SDK:', restErr);
+                            try {
+                                const fb = window.HuffathFirebase || (window.HuffathFirebaseReady ? await window.HuffathFirebaseReady : null);
+                                if (fb) {
+                                    const rawSheetsPayload = await fb.fetchAllSheets();
+                                    if (rawSheetsPayload && Array.isArray(rawSheetsPayload.sheets) && rawSheetsPayload.sheets.length > 0) {
+                                        resolvedData = normalizeDashboardPayload(rawSheetsPayload);
+                                        console.log('🔥 Live raw sheets fetched from Firestore SDK:', rawSheetsPayload.sheets.length, 'sheets');
+                                    }
+                                }
+                            } catch (fbErr) {
+                                console.warn('Firestore SDK fetch failed, trying Apps Script fallback:', fbErr);
+                            }
                         }
                     }
 
                     // 2. Fallback: Legacy / Raw Apps Script Web App (used seamlessly until first Firebase sync)
-                    if (!resolvedData) {
+                    if (!resolvedData && !preferLiveSheet) {
                         sourceLabel = 'Apps Script';
                         resolvedData = await fetchFromAppsScriptFallback();
                         console.log('🔄 Live data fetched from Apps Script fallback:', resolvedData);
@@ -6304,9 +6321,9 @@
 
                             <div className="flex items-center gap-2">
                                 <button 
-                                    onClick={loadLiveData}
+                                    onClick={() => loadLiveData({ preferLiveSheet: true })}
                                     disabled={isLoading}
-                                    title="تحديث البيانات من السحابة"
+                                    title="تحديث فوري من Google Sheets"
                                     className={`flex items-center gap-1.5 bg-slate-100 hover:bg-indigo-50 hover:text-indigo-600 text-slate-600 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
                                         isLoading ? 'opacity-70 cursor-not-allowed text-indigo-600 bg-indigo-50' : ''
                                     }`}
@@ -6907,9 +6924,9 @@
                             )}
 
                             <button 
-                                onClick={loadLiveData}
+                                onClick={() => loadLiveData({ preferLiveSheet: true })}
                                 disabled={isLoading}
-                                title="تحديث البيانات من السحابة"
+                                title="تحديث فوري من Google Sheets"
                                 className={`p-2.5 bg-slate-100 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 rounded-xl transition-all ${isLoading ? 'animate-spin text-indigo-600 bg-indigo-50' : ''}`}
                             >
                                 <RefreshCw size={16} />
@@ -6991,7 +7008,7 @@
                                         <span>نسخ مثال كود Apps Script</span>
                                     </button>
                                     <button 
-                                        onClick={loadLiveData}
+                                        onClick={() => loadLiveData({ preferLiveSheet: true })}
                                         className="flex items-center gap-1.5 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition-all"
                                     >
                                         <RefreshCw size={13} />
